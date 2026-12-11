@@ -1,7 +1,9 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
+use super::item_error::{self, ErrorPolicy, ErrorResolution, ItemFailure};
+use super::walk::{Entry, EntryKind, SourceWalk};
+use super::{Controller, ControllerState, OperationSelection, ReplaceResult, copy_unique_path};
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
 use anyhow::Context as AnyhowContext;
 use compio::BufResult;
@@ -20,11 +22,14 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::Instant;
-use walkdir::WalkDir;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "gvfs")]
 use gio::prelude::FileExtManual;
+
+/// How long a file copy runs between its progress reports, and the checks of its controller
+/// that follow them.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(thiserror::Error, Debug)]
 pub enum GioCopyError {
@@ -50,6 +55,12 @@ pub enum OpFlow {
     Continue,
     Skip,
     Cancelled,
+}
+
+/// What happens to an item after the user answered for its failure; a cancel ends the operation.
+enum Answer {
+    Retry,
+    Skip,
 }
 
 struct OpResult {
@@ -85,9 +96,12 @@ pub struct Context {
     controller: Controller,
     on_progress: Box<dyn OnProgress>,
     on_replace: Pin<Box<dyn OnReplace>>,
-    pub(crate) op_sel: OperationSelection,
+    on_error: Box<dyn OnError>,
+    op_sel: OperationSelection,
     replace_result_opt: Option<ReplaceResult>,
     remaining_conflicts: usize,
+    policy: ErrorPolicy,
+    progress_interval: Duration,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -102,6 +116,15 @@ impl<F> OnReplace for F where
 {
 }
 
+pub trait OnError:
+    for<'a> Fn(&'a ItemFailure) -> Pin<Box<dyn Future<Output = ErrorResolution> + 'a>> + 'static
+{
+}
+impl<F> OnError for F where
+    F: for<'a> Fn(&'a ItemFailure) -> Pin<Box<dyn Future<Output = ErrorResolution> + 'a>> + 'static
+{
+}
+
 impl Context {
     pub fn new(controller: Controller) -> Self {
         Self {
@@ -110,9 +133,12 @@ impl Context {
             controller,
             on_progress: Box::new(|_op, _progress| {}),
             on_replace: Box::pin(|_op, _count| Box::pin(async { ReplaceResult::Cancel })),
+            on_error: Box::new(|_failure| Box::pin(async { ErrorResolution::Cancel })),
             op_sel: OperationSelection::default(),
             replace_result_opt: None,
             remaining_conflicts: 0,
+            policy: ErrorPolicy::default(),
+            progress_interval: PROGRESS_INTERVAL,
         }
     }
 
@@ -136,63 +162,30 @@ impl Context {
                 continue;
             }
 
-            for entry in WalkDir::new(&from_parent).follow_root_links(false) {
+            let mut walk = SourceWalk::new(from_parent.clone(), to_parent);
+            while let Some(found) = walk.next() {
                 self.controller
                     .check()
                     .await
                     .map_err(|s| OperationError::from_state(s, &self.controller))?;
 
-                let entry = entry.map_err(|err| {
-                    OperationError::from_err(
-                        format!(
-                            "failed to walk directory {}: {}",
-                            from_parent.display(),
-                            err
-                        ),
-                        &self.controller,
-                    )
-                })?;
-                let file_type = entry.file_type();
-                let from = entry.into_path();
-                let kind = if file_type.is_dir() {
-                    OpKind::Mkdir
-                } else if file_type.is_file() {
-                    match method {
+                let Entry { from, to, kind } = match found {
+                    Ok(entry) => entry,
+                    Err(failure) => {
+                        match self.answer(&failure).await? {
+                            Answer::Retry => walk.retry(&failure),
+                            Answer::Skip => self.policy.skip_tree(failure),
+                        }
+                        continue;
+                    }
+                };
+                let kind = match kind {
+                    EntryKind::Dir => OpKind::Mkdir,
+                    EntryKind::File => match method {
                         Method::Copy => OpKind::Copy,
                         Method::Move { cross_device_copy } => OpKind::Move { cross_device_copy },
-                    }
-                } else if file_type.is_symlink() {
-                    let target = fs::read_link(&from).map_err(|err| {
-                        OperationError::from_err(
-                            format!("failed to read link {}: {}", from_parent.display(), err),
-                            &self.controller,
-                        )
-                    })?;
-                    OpKind::Symlink { target }
-                } else {
-                    //TODO: present dialog and allow continue
-                    return Err(OperationError::from_err(
-                        format!("{} is not a known file type", from.display()),
-                        &self.controller,
-                    ));
-                };
-                let to = if from == from_parent {
-                    // When copying a file, from matches from_parent, and to_parent must be used
-                    to_parent.clone()
-                } else {
-                    let relative = from.strip_prefix(&from_parent).map_err(|err| {
-                        OperationError::from_err(
-                            format!(
-                                "failed to remove prefix {} from {}: {}",
-                                from_parent.display(),
-                                from.display(),
-                                err
-                            ),
-                            &self.controller,
-                        )
-                    })?;
-                    //TODO: ensure to is inside of to_parent?
-                    to_parent.join(relative)
+                    },
+                    EntryKind::Symlink { target } => OpKind::Symlink { target },
                 };
                 let op = Op {
                     kind,
@@ -208,9 +201,6 @@ impl Context {
                     && let Some(cleanup_op) = op.move_cleanup_op()
                 {
                     cleanup_ops.push(cleanup_op);
-                }
-                if let Some(parent) = op.to.parent() {
-                    dirty_dirs.insert(parent.to_path_buf());
                 }
                 ops.push(op);
             }
@@ -234,36 +224,56 @@ impl Context {
             .count();
 
         let total_ops = ops.len();
-        for (current_ops, mut op) in ops.into_iter().enumerate() {
+        'ops: for (current_ops, mut op) in ops.into_iter().enumerate() {
             self.controller
                 .check()
                 .await
                 .map_err(|s| OperationError::from_state(s, &self.controller))?;
 
-            let progress = Progress {
+            let progress = || Progress {
                 current_ops,
                 total_ops,
                 current_bytes: 0,
                 total_bytes: None,
             };
-            (self.on_progress)(&op, &progress);
+            (self.on_progress)(&op, &progress());
+            if self.policy.in_skipped_tree(&op.from) {
+                continue;
+            }
             if op.is_cleanup && !(dirty_fds.is_empty() && dirty_dirs.is_empty()) {
                 self.sync(&mut dirty_fds, &mut dirty_dirs).await?;
             }
-            let result = op.run(self, progress).await.map_err(|err| {
-                OperationError::from_err(
-                    format!(
-                        "failed to {:?} {} to {}: {}",
-                        op.kind,
-                        op.from.display(),
-                        op.to.display(),
-                        err
-                    ),
-                    &self.controller,
-                )
-            })?;
-            let OpResult { flow, sync_file } = result;
+            let OpResult { flow, sync_file } = loop {
+                let err = match op.run(self, progress()).await {
+                    Ok(result) => break result,
+                    Err(err) => err,
+                };
+                let failure = ItemFailure {
+                    removal: op.is_cleanup,
+                    ..item_error::classify(err, &op.from, &op.to)?
+                };
+                match self.answer(&failure).await? {
+                    Answer::Retry => {}
+                    Answer::Skip => {
+                        op.skipped.cleanup.set(true);
+                        if matches!(op.kind, OpKind::Mkdir) {
+                            self.policy.skip_tree(failure);
+                        } else {
+                            self.policy.skip(failure);
+                        }
+                        continue 'ops;
+                    }
+                }
+            };
 
+            // Only a folder an op wrote into is synced: a skipped folder's destination may be a
+            // file, or missing.
+            if !op.is_cleanup
+                && flow == OpFlow::Continue
+                && let Some(parent) = op.to.parent()
+            {
+                dirty_dirs.insert(parent.to_path_buf());
+            }
             if let Some(file) = sync_file {
                 dirty_fds.push((file, op.to.clone()));
                 if dirty_fds.len() >= SYNC_BATCH {
@@ -277,6 +287,10 @@ impl Context {
                     if self.op_sel.ignored.contains(&op.from) {
                         // So add the to path to the selection
                         self.op_sel.selected.push(op.to);
+                        // A move's cleanup that ran has removed the source from where it was.
+                        if op.is_cleanup && flow == OpFlow::Continue {
+                            self.op_sel.moved.push(op.from);
+                        }
                     }
                 }
                 OpFlow::Cancelled => return Ok(OpFlow::Cancelled),
@@ -335,6 +349,49 @@ impl Context {
         self
     }
 
+    pub fn on_error(mut self, f: impl OnError) -> Self {
+        self.on_error = Box::new(f);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn progress_interval(mut self, interval: Duration) -> Self {
+        self.progress_interval = interval;
+        self
+    }
+
+    /// Asks what to do with `failure`, unless Skip with Apply to all was chosen before. A cancel
+    /// or pause made while the user was asked takes effect before the answer.
+    async fn answer(&mut self, failure: &ItemFailure) -> Result<Answer, OperationError> {
+        let resolution = if self.policy.skips_all() {
+            ErrorResolution::Skip(true)
+        } else {
+            (self.on_error)(failure).await
+        };
+        self.controller
+            .check()
+            .await
+            .map_err(|s| OperationError::from_state(s, &self.controller))?;
+        match resolution {
+            ErrorResolution::Retry => Ok(Answer::Retry),
+            ErrorResolution::Skip(apply_to_all) => {
+                if apply_to_all {
+                    self.policy.choose_skip_all();
+                }
+                Ok(Answer::Skip)
+            }
+            ErrorResolution::Cancel => Err(OperationError::from_state(
+                ControllerState::Cancelled,
+                &self.controller,
+            )),
+        }
+    }
+
+    /// What the operation selected, and the items it skipped after a failure.
+    pub fn into_outcome(self) -> (OperationSelection, Vec<ItemFailure>) {
+        (self.op_sel, self.policy.into_skipped())
+    }
+
     async fn replace(&mut self, op: &Op) -> Result<ControlFlow<OpResult, PathBuf>, Box<dyn Error>> {
         let replace_result = match self.replace_result_opt {
             Some(result) => result,
@@ -346,7 +403,9 @@ impl Context {
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
                 }
-                compio::fs::remove_file(&op.to).await?;
+                compio::fs::remove_file(&op.to)
+                    .await
+                    .context("failed to replace")?;
                 Ok(ControlFlow::Continue(op.to.clone()))
             }
             ReplaceResult::KeepBoth => match op.to.parent() {
@@ -358,6 +417,7 @@ impl Context {
                     self.replace_result_opt = Some(replace_result);
                 }
                 op.skipped.normal.set(true);
+                self.policy.keep_source(&op.from);
                 Ok(ControlFlow::Break(OpResult::skip()))
             }
             ReplaceResult::Cancel => Ok(ControlFlow::Break(OpResult::cancelled())),
@@ -422,16 +482,13 @@ impl Op {
         ctx: &mut Context,
         progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
-        if self.skipped.normal.get() || (self.is_cleanup && self.skipped.cleanup.get()) {
+        if self.skipped.normal.get()
+            || (self.is_cleanup && (self.skipped.cleanup.get() || ctx.policy.keeps(&self.from)))
+        {
             return Ok(OpResult::skip());
         }
 
-        let result = self.run_inner(ctx, progress).await;
-        if result.is_err() {
-            self.skipped.cleanup.set(true);
-        }
-
-        result
+        self.run_inner(ctx, progress).await
     }
 
     async fn run_inner(
@@ -470,18 +527,24 @@ impl Op {
                             // Try standard copy if hard link fails with cross device error
                             return self.run_inner_copy(ctx, progress).await;
                         }
-                        return Err(err.into());
+                        return Err(err).context("failed to link")?;
                     }
                 }
             }
             OpKind::Mkdir => {
-                compio::fs::create_dir_all(&self.to).await?;
+                compio::fs::create_dir_all(&self.to)
+                    .await
+                    .context("failed to create folder")?;
             }
             OpKind::Remove => {
-                compio::fs::remove_file(&self.from).await?;
+                compio::fs::remove_file(&self.from)
+                    .await
+                    .context("failed to remove")?;
             }
             OpKind::Rmdir => {
-                compio::fs::remove_dir(&self.from).await?;
+                compio::fs::remove_dir(&self.from)
+                    .await
+                    .context("failed to remove folder")?;
             }
             OpKind::Symlink { ref target } => {
                 // Remove `to` if overwriting and it is an existing file
@@ -495,14 +558,17 @@ impl Op {
                 }
                 #[cfg(unix)]
                 {
-                    std::os::unix::fs::symlink(target, &self.to)?;
+                    std::os::unix::fs::symlink(target, &self.to)
+                        .context("failed to create symbolic link")?;
                 }
                 #[cfg(windows)]
                 {
                     if target.is_dir() {
-                        std::os::windows::fs::symlink_dir(target, &self.to)?;
+                        std::os::windows::fs::symlink_dir(target, &self.to)
+                            .context("failed to create symbolic link")?;
                     } else {
-                        std::os::windows::fs::symlink_file(target, &self.to)?;
+                        std::os::windows::fs::symlink_file(target, &self.to)
+                            .context("failed to create symbolic link")?;
                     }
                 }
             }
@@ -660,7 +726,7 @@ impl Op {
 
             // Avoid spamming progress messages too early.
             let current = Instant::now();
-            if current.duration_since(last_progress_update).as_millis() > 49 {
+            if current.duration_since(last_progress_update) >= ctx.progress_interval {
                 last_progress_update = current;
                 (ctx.on_progress)(self, &progress);
 
@@ -771,7 +837,7 @@ impl Op {
                     if let Some(current_bytes) = value {
                         progress.current_bytes = current_bytes as u64;
                         let current = Instant::now();
-                        if current.duration_since(last_progress_update).as_millis() > 49 {
+                        if current.duration_since(last_progress_update) >= ctx.progress_interval {
                             last_progress_update = current;
                             (ctx.on_progress)(self, &progress);
                             // Also check if the progress was cancelled.
@@ -844,6 +910,9 @@ async fn run_pausable<T>(
         }
     }
 }
+
+#[cfg(test)]
+mod item_error_tests;
 
 #[cfg(all(test, feature = "gvfs"))]
 mod tests {

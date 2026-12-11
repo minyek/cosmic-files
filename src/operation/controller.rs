@@ -105,7 +105,7 @@ impl Controller {
     /// Pauses a running operation. Any other state is left alone, so a cancel or failure is
     /// never turned back into a pause that a resume would restart.
     pub fn pause(&self) {
-        self.transition(ControllerState::Running, ControllerState::Paused);
+        let _ = self.transition(ControllerState::Running, ControllerState::Paused);
     }
 
     /// Returns when the state is paused.
@@ -127,11 +127,18 @@ impl Controller {
     /// Resumes a paused operation. Any other state is left alone, so a cancel or failure that
     /// races a resume is never undone.
     pub fn unpause(&self) {
-        self.transition(ControllerState::Paused, ControllerState::Running);
+        let _ = self.transition(ControllerState::Paused, ControllerState::Running);
     }
 
-    /// Moves the state from `from` to `to`, waking waiters, only if it is still `from`.
-    fn transition(&self, from: ControllerState, to: ControllerState) {
+    /// Fails a running operation, and returns whether it did. Any other state is left alone, so
+    /// a cancel is never reported as a failure.
+    pub fn fail(&self) -> bool {
+        self.transition(ControllerState::Running, ControllerState::Failed)
+    }
+
+    /// Moves the state from `from` to `to`, waking waiters, only if it is still `from`, and
+    /// returns whether it did.
+    fn transition(&self, from: ControllerState, to: ControllerState) -> bool {
         let changed = self
             .inner
             .state
@@ -145,6 +152,7 @@ impl Controller {
         if changed {
             self.inner.notify.notify_waiters();
         }
+        changed
     }
 }
 
@@ -269,6 +277,16 @@ mod tests {
         controller.set_state(ControllerState::Failed);
         controller.unpause();
         assert_eq!(controller.state(), ControllerState::Failed);
+    }
+
+    // An operation that ends having skipped items is marked failed only while it still runs: a
+    // cancel the user made meanwhile is never reported as a failure.
+    #[test]
+    fn failing_a_cancelled_operation_keeps_it_cancelled() {
+        let controller = Controller::default();
+        controller.cancel();
+        assert!(!controller.fail());
+        assert_eq!(controller.state(), ControllerState::Cancelled);
     }
 
     #[test]

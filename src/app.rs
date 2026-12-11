@@ -75,6 +75,7 @@ use crate::mime_app::{self, MimeApp, MimeAppCache, MimeAppMatch};
 use crate::mounter::{
     MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage,
 };
+use crate::operation::item_error::{self, ErrorResolution, ItemFailure};
 use crate::operation::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
 };
@@ -110,6 +111,9 @@ static MOUNT_ERROR_TRY_AGAIN_BUTTON_ID: LazyLock<widget::Id> =
 
 pub(crate) static REPLACE_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("replace-button"));
+
+pub(crate) static ITEM_ERROR_RETRY_BUTTON_ID: LazyLock<widget::Id> =
+    LazyLock::new(|| widget::Id::new("item-error-retry-button"));
 
 /// Most recent completed/failed operations to retain for the history view.
 const MAX_OPERATION_HISTORY: usize = 256;
@@ -159,6 +163,46 @@ fn failed_operations_text<C, E: fmt::Display>(
         .filter_map(|id| failed_operation_text(failed_operations, *id))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn skipped_items(err: &OperationError) -> Option<&[ItemFailure]> {
+    match &err.kind {
+        OperationErrorType::Skipped { failures, .. } => Some(failures),
+        OperationErrorType::Generic(_) | OperationErrorType::PasswordRequired => None,
+    }
+}
+
+/// The failed-operations dialog's title, which says items were skipped only when every listed
+/// operation still in the history skipped items rather than failing outright.
+fn failed_operations_title<C>(
+    failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
+    ids: &[u64],
+) -> String {
+    let mut listed = ids
+        .iter()
+        .filter_map(|id| failed_operations.get(id))
+        .peekable();
+    if listed.peek().is_some() && listed.all(|(_, _, err)| skipped_items(err).is_some()) {
+        fl!("items-skipped-title")
+    } else {
+        "Failed operations".to_string()
+    }
+}
+
+/// The operations that copy or move again what the listed failed operations skipped; an
+/// operation that failed outright, or has left the history, adds none.
+pub(crate) fn retry_skipped<C>(
+    failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
+    ids: &[u64],
+) -> Vec<Operation> {
+    ids.iter()
+        .filter_map(|id| failed_operations.get(id))
+        .flat_map(|(operation, _, err)| {
+            skipped_items(err).map_or_else(Vec::new, |failures| {
+                item_error::retry_operations(operation, failures)
+            })
+        })
+        .collect()
 }
 
 /// What a batch of watcher events did to a tab's listing.
@@ -617,6 +661,7 @@ pub enum Message {
     RemoveFromRecents(Option<Entity>),
     Rename(Option<Entity>),
     ReplaceResult(ReplaceResult),
+    ItemErrorResult(ErrorResolution),
     RestoreFromTrash(Option<Entity>),
     SaveSortNames,
     ScrollTab(i16),
@@ -785,6 +830,11 @@ pub enum DialogPage {
         apply_to_all: bool,
         conflict_count: usize,
         tx: mpsc::Sender<ReplaceResult>,
+    },
+    ItemError {
+        failure: ItemFailure,
+        apply_to_all: bool,
+        tx: mpsc::Sender<ErrorResolution>,
     },
     SetExecutableAndLaunch {
         path: PathBuf,
@@ -955,7 +1005,7 @@ pub struct App {
     pending_operations: BTreeMap<u64, (Operation, Controller)>,
     progress_operations: BTreeSet<u64>,
     complete_operations: BTreeMap<u64, Operation>,
-    failed_operations: BTreeMap<u64, (Operation, Controller, String)>,
+    failed_operations: BTreeMap<u64, (Operation, Controller, OperationError)>,
     scrollable_id: widget::Id,
     search_id: widget::Id,
     size: Option<Size>,
@@ -1714,17 +1764,8 @@ impl App {
                     if self.update_favorites([(from, to)].as_slice()) {
                         commands.push(self.update_config());
                     }
-                } else if let Operation::Move {
-                    ref paths, ref to, ..
-                } = op
-                {
-                    let path_changes: Box<[_]> = paths
-                        .iter()
-                        .filter_map(|from| from.file_name().map(|name| (from, to.join(name))))
-                        .collect();
-                    if self.update_favorites(&path_changes) {
-                        commands.push(self.update_config());
-                    }
+                } else if let Operation::Move { ref to, .. } = op {
+                    commands.push(self.follow_moved_favorites(&op_sel_pending.moved, to));
                 }
 
                 if matches!(op, Operation::RemoveFromRecents { .. }) {
@@ -1758,8 +1799,18 @@ impl App {
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
                 // Only show dialog if not cancelled
                 if !controller.is_cancelled() {
-                    match err.kind {
-                        OperationErrorType::Generic(_) => failed.push(id),
+                    match &err.kind {
+                        OperationErrorType::Generic(_) => {
+                            failed.push(id);
+                        }
+                        // What did move or copy is shown as a success would show it.
+                        OperationErrorType::Skipped { selection, .. } => {
+                            failed.push(id);
+                            if let Operation::Move { to, .. } = &op {
+                                tasks.push(self.follow_moved_favorites(&selection.moved, to));
+                            }
+                            tasks.push(self.rescan_operation_selection(selection.clone()));
+                        }
                         OperationErrorType::PasswordRequired => {
                             tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                                 id,
@@ -1771,8 +1822,7 @@ impl App {
 
                 // Remove from progress
                 self.progress_operations.remove(&id);
-                self.failed_operations
-                    .insert(id, (op, controller, err.to_string()));
+                self.failed_operations.insert(id, (op, controller, err));
                 cap_operation_history(&mut self.failed_operations);
             }
         }
@@ -1793,6 +1843,23 @@ impl App {
             self.progress_operations.clear();
         }
         Task::batch(tasks)
+    }
+
+    /// Points the favorites under each moved source at its new place.
+    fn follow_moved_favorites<'a>(
+        &mut self,
+        sources: impl IntoIterator<Item = &'a PathBuf>,
+        to: &Path,
+    ) -> Task<Message> {
+        let path_changes: Box<[_]> = sources
+            .into_iter()
+            .filter_map(|from| from.file_name().map(|name| (from, to.join(name))))
+            .collect();
+        if self.update_favorites(&path_changes) {
+            self.update_config()
+        } else {
+            Task::none()
+        }
     }
 
     fn remove_window(&mut self, id: &window::Id) {
@@ -2618,7 +2685,7 @@ impl App {
                 let progress = controller.progress();
                 section = section.add(widget::column::with_children([
                     widget::text::body(op.pending_text(progress, controller.state())).into(),
-                    widget::text::body(error).into(),
+                    widget::text::body(error.to_string()).into(),
                 ]));
             }
             children.push(section.into());
@@ -3564,8 +3631,10 @@ impl Application for App {
                         DialogPage::FailedOperation(id) => {
                             log::warn!("TODO: retry operation {id}");
                         }
-                        DialogPage::FailedOperations(_ids) => {
-                            log::warn!("TODO: retry operations");
+                        DialogPage::FailedOperations(ids) => {
+                            for operation in retry_skipped(&self.failed_operations, &ids) {
+                                tasks.push(self.operation(operation));
+                            }
                         }
                         DialogPage::ExtractPassword { id, password } => {
                             // The failed operation may have been evicted from the capped history.
@@ -3683,6 +3752,9 @@ impl Application for App {
                         }
                         DialogPage::Replace { .. } => {
                             log::warn!("replace dialog should be completed with replace result");
+                        }
+                        DialogPage::ItemError { .. } => {
+                            log::warn!("item error dialog should be completed with its answer");
                         }
                         DialogPage::SetExecutableAndLaunch { path } => {
                             tasks.push(self.operation(Operation::SetExecutableAndLaunch { path }));
@@ -4681,6 +4753,25 @@ impl Application for App {
                         }
                         other => {
                             log::warn!("tried to send replace result to the wrong dialog");
+                            return Task::batch([task, self.dialog_pages.push_front(other)]);
+                        }
+                    }
+                }
+            }
+            Message::ItemErrorResult(resolution) => {
+                if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
+                    match dialog_page {
+                        DialogPage::ItemError { tx, .. } => {
+                            return Task::batch([
+                                task,
+                                Task::future(async move {
+                                    let _ = tx.send(resolution).await;
+                                    cosmic::action::none()
+                                }),
+                            ]);
+                        }
+                        other => {
+                            log::warn!("tried to send item error result to the wrong dialog");
                             return Task::batch([task, self.dialog_pages.push_front(other)]);
                         }
                     }
@@ -6274,18 +6365,30 @@ impl Application for App {
             }
             DialogPage::FailedOperations(ids) => {
                 let error_text = failed_operations_text(&self.failed_operations, ids);
-                widget::dialog()
-                    .title("Failed operations")
+                let dialog = widget::dialog()
+                    .title(failed_operations_title(&self.failed_operations, ids))
                     .body(error_text.clone())
                     .icon(icon::from_name("dialog-error").size(64))
-                    //TODO: retry action
-                    .primary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
                     .secondary_action(
                         widget::button::standard(fl!("copy-to-clipboard"))
                             .on_press(Message::CopyText(error_text)),
+                    );
+                let can_retry_skipped = !retry_skipped(&self.failed_operations, ids).is_empty();
+                if can_retry_skipped {
+                    dialog
+                        .primary_action(
+                            widget::button::suggested(fl!("retry-skipped"))
+                                .on_press(Message::DialogComplete),
+                        )
+                        .tertiary_action(
+                            widget::button::text(fl!("cancel")).on_press(Message::DialogCancel),
+                        )
+                } else {
+                    //TODO: retry action
+                    dialog.primary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                     )
+                }
             }
             DialogPage::ExtractPassword { id, password } => widget::dialog()
                 .title(fl!("extract-password-required"))
@@ -6936,6 +7039,45 @@ impl Application for App {
                         "set-executable-and-launch-description",
                         name = name
                     )))
+            }
+            DialogPage::ItemError {
+                failure,
+                apply_to_all,
+                tx,
+            } => {
+                let filename = failure.path.file_name().map_or_else(
+                    || failure.path.to_string_lossy(),
+                    |name| name.to_string_lossy(),
+                );
+                widget::dialog()
+                    .title(fl!("item-error-title", filename = filename))
+                    .body(failure.message.clone())
+                    .icon(icon::from_name("dialog-error").size(64))
+                    .control(widget::text::body(failure.path.display().to_string()))
+                    .control(
+                        widget::checkbox(*apply_to_all)
+                            .label(fl!("apply-to-all"))
+                            .on_toggle(|apply_to_all| {
+                                Message::DialogUpdate(DialogPage::ItemError {
+                                    failure: failure.clone(),
+                                    apply_to_all,
+                                    tx: tx.clone(),
+                                })
+                            }),
+                    )
+                    .primary_action(
+                        widget::button::suggested(fl!("retry"))
+                            .on_press(Message::ItemErrorResult(ErrorResolution::Retry))
+                            .id(ITEM_ERROR_RETRY_BUTTON_ID.clone()),
+                    )
+                    // Apply to all never retries: retrying every later failure could loop.
+                    .secondary_action(widget::button::standard(fl!("skip")).on_press(
+                        Message::ItemErrorResult(ErrorResolution::Skip(*apply_to_all)),
+                    ))
+                    .tertiary_action(
+                        widget::button::text(fl!("cancel"))
+                            .on_press(Message::ItemErrorResult(ErrorResolution::Cancel)),
+                    )
             }
             DialogPage::FavoritePathError { path, .. } => widget::dialog()
                 .title(fl!("favorite-path-error"))
@@ -7934,9 +8076,11 @@ mod tests {
 
     use super::{
         ListingChange, MAX_OPERATION_HISTORY, Mime, OpenTargets, Operation, cap_operation_history,
-        classify_events, failed_operation_text, failed_operations_text,
-        retry_extract_with_password,
+        classify_events, failed_operation_text, failed_operations_text, failed_operations_title,
+        retry_extract_with_password, retry_skipped,
     };
+    use crate::operation::item_error::{ErrorResolution, ItemFailure};
+    use crate::operation::{Controller, OperationError, OperationErrorType, OperationSelection};
 
     fn event(kind: EventKind, path: &str) -> DebouncedEvent {
         DebouncedEvent::new(
@@ -8264,6 +8408,533 @@ mod tests {
             cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) => message,
             _ => panic!("the task must return an application message"),
         }
+    }
+
+    fn unreadable_item() -> ItemFailure {
+        ItemFailure::new(
+            Path::new("/source/unreadable.txt"),
+            Path::new("/destination/unreadable.txt"),
+            "Permission denied (os error 13)".to_string(),
+        )
+    }
+
+    /// Opens an item error dialog in `app`, returning the end the operation awaits its answer on.
+    fn open_item_error_dialog(
+        app: &mut super::App,
+    ) -> tokio::sync::mpsc::Receiver<ErrorResolution> {
+        use cosmic::Application;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::ItemError {
+                failure: unreadable_item(),
+                apply_to_all: false,
+                tx,
+            },
+            None,
+        ));
+        rx
+    }
+
+    /// Runs every action of `task` to its end.
+    async fn run_to_end(task: super::Task<super::Message>) {
+        use cosmic::iced::futures::StreamExt;
+        if let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+    }
+
+    /// A copy or move failure that skipped each `(from, to)` item.
+    fn skipped(items: &[(&str, &str)]) -> OperationError {
+        OperationError {
+            kind: OperationErrorType::Skipped {
+                failures: items
+                    .iter()
+                    .map(|(from, to)| {
+                        ItemFailure::new(
+                            Path::new(from),
+                            Path::new(to),
+                            "Permission denied (os error 13)".to_string(),
+                        )
+                    })
+                    .collect(),
+                selection: OperationSelection::default(),
+            },
+        }
+    }
+
+    /// `skipped(items)` from a move that removed the sources `moved`.
+    fn skipped_moving(items: &[(&str, &str)], moved: &[&str]) -> OperationError {
+        let mut err = skipped(items);
+        if let OperationErrorType::Skipped { selection, .. } = &mut err.kind {
+            selection.moved = moved.iter().map(PathBuf::from).collect();
+        }
+        err
+    }
+
+    fn copy(paths: &[&str], to: &str) -> Operation {
+        Operation::Copy {
+            paths: paths.iter().map(PathBuf::from).collect(),
+            to: PathBuf::from(to),
+        }
+    }
+
+    // Retry skipped copies each skipped item again into the folder it was to land in, one copy
+    // per destination folder, in the order the items failed.
+    #[test]
+    fn retry_skipped_requeues_one_operation_per_destination() {
+        let failed = BTreeMap::from([(
+            7,
+            (
+                copy(&["/src/photos", "/src/notes.txt"], "/dst"),
+                (),
+                skipped(&[
+                    ("/src/photos/a.jpg", "/dst/photos/a.jpg"),
+                    ("/src/notes.txt", "/dst/notes.txt"),
+                    ("/src/photos/raw/c.raw", "/dst/photos/raw/c.raw"),
+                    ("/src/photos/b.jpg", "/dst/photos/b.jpg"),
+                ]),
+            ),
+        )]);
+
+        assert_eq!(
+            retry_skipped(&failed, &[7]),
+            [
+                copy(&["/src/photos/a.jpg", "/src/photos/b.jpg"], "/dst/photos"),
+                copy(&["/src/notes.txt"], "/dst"),
+                copy(&["/src/photos/raw/c.raw"], "/dst/photos/raw"),
+            ]
+        );
+    }
+
+    // A move that removes its sources, even when it copies them onto another device, is retried
+    // as one move of each source it was given that still holds a skipped item; a source whose
+    // name merely starts like one is not.
+    #[test]
+    fn retry_skipped_of_a_move_moves_each_source_holding_a_skipped_item() {
+        let failed = BTreeMap::from([(
+            7,
+            (
+                Operation::Move {
+                    paths: ["/src/a", "/src/ab", "/src/c"].map(PathBuf::from).into(),
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: false,
+                },
+                (),
+                skipped(&[("/src/c", "/dst/c"), ("/src/ab/x/y.txt", "/dst/ab/x/y.txt")]),
+            ),
+        )]);
+
+        assert_eq!(
+            retry_skipped(&failed, &[7]),
+            [Operation::Move {
+                paths: ["/src/ab", "/src/c"].map(PathBuf::from).into(),
+                to: PathBuf::from("/dst"),
+                cross_device_copy: false,
+            }]
+        );
+    }
+
+    // A drag-and-drop move may have copied onto another device and kept every source, so Retry
+    // skipped moves only the skipped items, each into the folder it was to land in.
+    #[test]
+    fn retry_skipped_of_a_cross_device_move_moves_only_the_skipped_items() {
+        let failed = BTreeMap::from([(
+            7,
+            (
+                Operation::Move {
+                    paths: ["/src/a", "/src/c"].map(PathBuf::from).into(),
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: true,
+                },
+                (),
+                skipped(&[("/src/c", "/dst/c"), ("/src/a/x/y.txt", "/dst/a/x/y.txt")]),
+            ),
+        )]);
+
+        assert_eq!(
+            retry_skipped(&failed, &[7]),
+            [
+                Operation::Move {
+                    paths: vec![PathBuf::from("/src/c")],
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: true,
+                },
+                Operation::Move {
+                    paths: vec![PathBuf::from("/src/a/x/y.txt")],
+                    to: PathBuf::from("/dst/a/x"),
+                    cross_device_copy: true,
+                },
+            ]
+        );
+    }
+
+    // A drag-and-drop move's failed source removals reached their destination already: onto
+    // another device they are source folders the drag kept, so Retry skipped leaves them out
+    // and retries the rest, and a drag whose only skips are removals retries nothing.
+    #[test]
+    fn retry_skipped_of_a_drag_leaves_out_the_sources_it_failed_to_remove() {
+        let drag = || Operation::Move {
+            paths: ["/src/a", "/src/c"].map(PathBuf::from).into(),
+            to: PathBuf::from("/dst"),
+            cross_device_copy: true,
+        };
+        let with_removal = |mut err: OperationError| {
+            let OperationErrorType::Skipped { failures, .. } = &mut err.kind else {
+                unreachable!("skipped builds a Skipped error");
+            };
+            failures[0].removal = true;
+            err
+        };
+        let failed = BTreeMap::from([
+            (
+                7,
+                (
+                    drag(),
+                    (),
+                    with_removal(skipped(&[("/src/a/x", "/dst/a/x"), ("/src/c", "/dst/c")])),
+                ),
+            ),
+            (
+                8,
+                (
+                    drag(),
+                    (),
+                    with_removal(skipped(&[("/src/a/x", "/dst/a/x")])),
+                ),
+            ),
+        ]);
+
+        assert_eq!(
+            retry_skipped(&failed, &[7]),
+            [Operation::Move {
+                paths: vec![PathBuf::from("/src/c")],
+                to: PathBuf::from("/dst"),
+                cross_device_copy: true,
+            }]
+        );
+        assert_eq!(retry_skipped(&failed, &[8]), []);
+    }
+
+    // Of several failed operations, only those that skipped items are retried; one that failed
+    // outright or has left the history adds nothing.
+    #[test]
+    fn retry_skipped_retries_only_operations_that_skipped_items() {
+        let failed = BTreeMap::from([
+            (
+                6,
+                (
+                    copy(&["/src/a.txt"], "/dst"),
+                    (),
+                    OperationError::from_msg("No space left on device"),
+                ),
+            ),
+            (
+                7,
+                (
+                    copy(&["/src/b.txt"], "/dst"),
+                    (),
+                    skipped(&[("/src/b.txt", "/dst/b.txt")]),
+                ),
+            ),
+        ]);
+
+        assert_eq!(
+            retry_skipped(&failed, &[5, 6, 7]),
+            [copy(&["/src/b.txt"], "/dst")]
+        );
+    }
+
+    // The failed-operations dialog says items were skipped only when every operation it lists
+    // skipped items rather than failing outright.
+    #[test]
+    fn only_operations_that_skipped_items_are_titled_as_skips() {
+        let failed = BTreeMap::from([
+            (
+                6,
+                (
+                    copy(&["/src/a.txt"], "/dst"),
+                    (),
+                    OperationError::from_msg("No space left on device"),
+                ),
+            ),
+            (
+                7,
+                (
+                    copy(&["/src/b.txt"], "/dst"),
+                    (),
+                    skipped(&[("/src/b.txt", "/dst/b.txt")]),
+                ),
+            ),
+        ]);
+
+        let skipped_title = failed_operations_title(&failed, &[7]);
+        assert_eq!(skipped_title, crate::fl!("items-skipped-title"));
+        assert_ne!(failed_operations_title(&failed, &[6, 7]), skipped_title);
+        assert_ne!(failed_operations_title(&failed, &[6]), skipped_title);
+    }
+
+    // A move that skipped items points the favorites of each source it removed at its new place,
+    // and leaves the others where they are: one still holding a skipped item, and one kept for a
+    // file the user chose not to replace, which holds no skipped item. It lists the skips.
+    #[tokio::test]
+    async fn a_move_that_skipped_items_follows_only_the_favorites_that_left() -> std::io::Result<()>
+    {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.config.favorites = vec![
+            crate::config::Favorite::Path(PathBuf::from("/src/left/inner")),
+            crate::config::Favorite::Path(PathBuf::from("/src/kept")),
+            crate::config::Favorite::Path(PathBuf::from("/src/replace-kept")),
+        ];
+        let id = 7;
+        app.pending_operations.insert(
+            id,
+            (
+                Operation::Move {
+                    paths: ["/src/left", "/src/kept", "/src/replace-kept"]
+                        .map(PathBuf::from)
+                        .into(),
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: false,
+                },
+                Controller::default(),
+            ),
+        );
+
+        let _ = app.update(super::Message::PendingError(
+            id,
+            skipped_moving(&[("/src/kept/x.txt", "/dst/kept/x.txt")], &["/src/left"]),
+        ));
+
+        assert_eq!(
+            app.config.favorites,
+            [
+                crate::config::Favorite::Path(PathBuf::from("/dst/left/inner")),
+                crate::config::Favorite::Path(PathBuf::from("/src/kept")),
+                crate::config::Favorite::Path(PathBuf::from("/src/replace-kept")),
+            ]
+        );
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(super::DialogPage::FailedOperations(ids)) if ids == &[id]
+        ));
+        assert!(matches!(
+            app.failed_operations.get(&id),
+            Some((_, _, err)) if matches!(err.kind, OperationErrorType::Skipped { .. })
+        ));
+        Ok(())
+    }
+
+    // A drag-and-drop move that skipped items points the favorites of each source it removed at
+    // its new place, and leaves those of the sources it kept, including any it copied onto
+    // another drive, where they are.
+    #[tokio::test]
+    async fn a_drag_that_skipped_items_follows_only_the_favorites_it_removed() -> std::io::Result<()>
+    {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.config.favorites = vec![
+            crate::config::Favorite::Path(PathBuf::from("/src/photos")),
+            crate::config::Favorite::Path(PathBuf::from("/src/notes.txt")),
+            crate::config::Favorite::Path(PathBuf::from("/src/album/2024")),
+        ];
+        let id = 7;
+        app.pending_operations.insert(
+            id,
+            (
+                Operation::Move {
+                    paths: ["/src/photos", "/src/notes.txt", "/src/album"]
+                        .map(PathBuf::from)
+                        .into(),
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: true,
+                },
+                Controller::default(),
+            ),
+        );
+
+        let _ = app.update(super::Message::PendingError(
+            id,
+            skipped_moving(&[("/src/photos/2023", "/dst/photos/2023")], &["/src/album"]),
+        ));
+
+        assert_eq!(
+            app.config.favorites,
+            [
+                crate::config::Favorite::Path(PathBuf::from("/src/photos")),
+                crate::config::Favorite::Path(PathBuf::from("/src/notes.txt")),
+                crate::config::Favorite::Path(PathBuf::from("/dst/album/2024")),
+            ]
+        );
+        Ok(())
+    }
+
+    // A move that ends as a success points the favorites of each source it removed at its new
+    // place, and leaves those of a source it kept where they are.
+    #[tokio::test]
+    async fn a_move_follows_only_the_favorites_of_the_sources_it_removed() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.config.favorites = vec![
+            crate::config::Favorite::Path(PathBuf::from("/src/moved/inner")),
+            crate::config::Favorite::Path(PathBuf::from("/src/kept")),
+        ];
+        let id = 7;
+        app.pending_operations.insert(
+            id,
+            (
+                Operation::Move {
+                    paths: ["/src/moved", "/src/kept"].map(PathBuf::from).into(),
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: true,
+                },
+                Controller::default(),
+            ),
+        );
+
+        let _ = app.update(super::Message::PendingComplete(
+            id,
+            OperationSelection {
+                moved: vec![PathBuf::from("/src/moved")],
+                ..OperationSelection::default()
+            },
+        ));
+
+        assert_eq!(
+            app.config.favorites,
+            [
+                crate::config::Favorite::Path(PathBuf::from("/dst/moved/inner")),
+                crate::config::Favorite::Path(PathBuf::from("/src/kept")),
+            ]
+        );
+        Ok(())
+    }
+
+    // Retry skipped in the failed-operations dialog queues the retries of what it lists.
+    #[tokio::test]
+    async fn retry_skipped_in_the_dialog_queues_what_was_skipped() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let id = 7;
+        app.failed_operations.insert(
+            id,
+            (
+                copy(&["/src/a.txt"], "/dst"),
+                Controller::default(),
+                skipped(&[("/src/a.txt", "/dst/a.txt")]),
+            ),
+        );
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::FailedOperations(vec![id]),
+            None,
+        ));
+
+        let _ = app.update(super::Message::DialogComplete);
+
+        let queued: Vec<Operation> = app
+            .pending_operations
+            .values()
+            .map(|(operation, _)| operation.clone())
+            .collect();
+        assert_eq!(queued, [copy(&["/src/a.txt"], "/dst")]);
+        Ok(())
+    }
+
+    // Each answer of the item error dialog closes it and reaches the operation waiting on it.
+    #[tokio::test]
+    async fn item_error_dialog_routes_its_result_to_the_operation() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        for answer in [
+            ErrorResolution::Retry,
+            ErrorResolution::Skip(false),
+            ErrorResolution::Skip(true),
+            ErrorResolution::Cancel,
+        ] {
+            let mut app = test_app(&dir);
+            let mut rx = open_item_error_dialog(&mut app);
+
+            run_to_end(app.update(super::Message::ItemErrorResult(answer))).await;
+
+            assert_eq!(rx.recv().await, Some(answer));
+            assert!(
+                app.dialog_pages.front().is_none(),
+                "the dialog answered {answer:?} is still open"
+            );
+        }
+        Ok(())
+    }
+
+    // An answer that reaches another dialog leaves that dialog open and answers no operation.
+    #[tokio::test]
+    async fn an_item_error_answer_leaves_another_dialog_in_place() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::EmptyTrash,
+            None,
+        ));
+        let mut rx = open_item_error_dialog(&mut app);
+
+        run_to_end(
+            app.update(super::Message::ItemErrorResult(ErrorResolution::Skip(
+                false,
+            ))),
+        )
+        .await;
+
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(super::DialogPage::EmptyTrash)
+        ));
+        assert_eq!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        );
+        Ok(())
+    }
+
+    // Closing the item error dialog without an answer, by its close button or Escape, cancels
+    // the operation that asked.
+    #[tokio::test]
+    async fn closing_the_item_error_dialog_cancels() -> std::io::Result<()> {
+        use cosmic::Application;
+        use cosmic::iced::futures::{StreamExt, channel::mpsc, future};
+        let dir = tempfile::TempDir::new()?;
+        let closes: [fn(&mut super::App) -> super::Task<super::Message>; 2] = [
+            |app| app.update(super::Message::DialogCancel),
+            |app| app.on_escape(),
+        ];
+        for close in closes {
+            let mut app = test_app(&dir);
+            let (msg_tx, mut msg_rx) = mpsc::channel(1);
+            let ask = crate::operation::handle_item_error(
+                std::sync::Arc::new(tokio::sync::Mutex::new(msg_tx)),
+                unreadable_item(),
+            );
+            let answer_by_closing = async {
+                let push = msg_rx
+                    .next()
+                    .await
+                    .expect("the operation asks through a dialog");
+                let _ = app.update(push);
+                assert!(matches!(
+                    app.dialog_pages.front(),
+                    Some(super::DialogPage::ItemError { .. })
+                ));
+                run_to_end(close(&mut app)).await;
+            };
+
+            let (answer, ()) = future::join(ask, answer_by_closing).await;
+
+            assert_eq!(answer, ErrorResolution::Cancel);
+        }
+        Ok(())
     }
 
     #[tokio::test]

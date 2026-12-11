@@ -131,3 +131,15 @@ pub(super) fn assert_rename_fault() {
     assert_eq!(result, -1, "rename fault was not installed");
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(errno));
 }
+
+/// Makes a named pipe at `path`: a source that is neither a file, a folder nor a symlink.
+pub(super) fn mkfifo(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `path` is a valid C string that outlives the call.
+    if unsafe { libc::mkfifo(path.as_ptr(), 0o644) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}

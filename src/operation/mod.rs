@@ -5,13 +5,14 @@ use std::borrow::Cow;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use walkdir::WalkDir;
 use zip::AesMode::Aes256;
 
-use crate::app::{ArchiveType, DialogPage, Message, REPLACE_BUTTON_ID};
+use crate::app::{ArchiveType, DialogPage, ITEM_ERROR_RETRY_BUTTON_ID, Message, REPLACE_BUTTON_ID};
 use crate::config::IconSizes;
 use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
@@ -29,7 +30,11 @@ mod notifiers;
 pub use self::reader::OpReader;
 pub mod reader;
 
-use self::recursive::{Context, Method};
+pub mod item_error;
+mod walk;
+
+use self::item_error::{ErrorResolution, ItemFailure};
+use self::recursive::{Context, Method, OpFlow};
 pub mod recursive;
 
 /// Builds the item shown for one side of a replace prompt, on compio's blocking pool because
@@ -139,6 +144,52 @@ async fn handle_replace(
     rx.recv().await.unwrap_or(ReplaceResult::Cancel)
 }
 
+pub(crate) async fn handle_item_error(
+    msg_tx: Arc<TokioMutex<Sender<Message>>>,
+    failure: ItemFailure,
+) -> ErrorResolution {
+    let (tx, mut rx) = mpsc::channel(1);
+    let _ = msg_tx
+        .lock()
+        .await
+        .send(Message::DialogPush(
+            DialogPage::ItemError {
+                failure,
+                apply_to_all: false,
+                tx,
+            },
+            Some(ITEM_ERROR_RETRY_BUTTON_ID.clone()),
+        ))
+        .await;
+    // A dialog closed without an answer drops its sender, which cancels.
+    rx.recv().await.unwrap_or(ErrorResolution::Cancel)
+}
+
+/// Ends a copy or move that skipped items as failed, listing them, unless it was cancelled
+/// meanwhile: a cancel is never reported as a failure.
+async fn end_with_skips(
+    controller: &Controller,
+    failures: Vec<ItemFailure>,
+    selection: OperationSelection,
+) -> Result<OperationSelection, OperationError> {
+    // A pause between the check and the failure fails the transition; the next check waits it out.
+    loop {
+        controller
+            .check()
+            .await
+            .map_err(|s| OperationError::from_state(s, controller))?;
+        if controller.fail() {
+            break;
+        }
+    }
+    Err(OperationError {
+        kind: OperationErrorType::Skipped {
+            failures,
+            selection,
+        },
+    })
+}
+
 fn get_directory_name(file_name: &str) -> &str {
     // TODO: Chain with COMPOUND_EXTENSIONS once more formats are supported
     for ext in crate::archive::SUPPORTED_EXTENSIONS {
@@ -203,41 +254,47 @@ async fn copy_or_move(
         // Attempt quick and simple renames
         //TODO: allow rename to be used for directories in recursive context?
 
-        let from_to_pairs: Vec<(PathBuf, PathBuf)> = if matches!(method, Method::Move { .. }) {
-            from_to_pairs_iter
-                .map(|(from, to)| async move {
-                    //TODO: show replace dialog here?
-                    if to.exists() {
-                        return Some((from, to));
-                    }
+        // The sources renamed whole, and the pairs left to move item by item.
+        let (renamed, from_to_pairs): (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>) =
+            if matches!(method, Method::Move { .. }) {
+                from_to_pairs_iter
+                    .map(|(from, to)| async move {
+                        //TODO: show replace dialog here?
+                        if to.exists() {
+                            return ControlFlow::Continue((from, to));
+                        }
 
-                    match compio::fs::rename(&from, &to).await {
-                        Ok(()) => {
-                            log::info!("renamed {} to {}", from.display(), to.display());
-                            None
+                        match compio::fs::rename(&from, &to).await {
+                            Ok(()) => {
+                                log::info!("renamed {} to {}", from.display(), to.display());
+                                ControlFlow::Break(from)
+                            }
+                            Err(err) => {
+                                log::info!(
+                                    "failed to rename {} to {}, fallback to recursive move: {}",
+                                    from.display(),
+                                    to.display(),
+                                    err
+                                );
+                                ControlFlow::Continue((from, to))
+                            }
                         }
-                        Err(err) => {
-                            log::info!(
-                                "failed to rename {} to {}, fallback to recursive move: {}",
-                                from.display(),
-                                to.display(),
-                                err
-                            );
-                            Some((from, to))
-                        }
-                    }
-                })
-                .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>()
-                .fold(Vec::new(), |mut pairs, pair| async move {
-                    if let Some(pair) = pair {
-                        pairs.push(pair);
-                    }
-                    pairs
-                })
-                .await
-        } else {
-            from_to_pairs_iter.collect()
-        };
+                    })
+                    .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>()
+                    .fold(
+                        (Vec::new(), Vec::new()),
+                        |(mut renamed, mut pairs), pair| async move {
+                            match pair {
+                                ControlFlow::Break(from) => renamed.push(from),
+                                ControlFlow::Continue(from_to) => pairs.push(from_to),
+                            }
+                            (renamed, pairs)
+                        },
+                    )
+                    .await
+            } else {
+                (Vec::new(), from_to_pairs_iter.collect())
+            };
 
         let mut context = Context::new(controller.clone());
 
@@ -274,11 +331,31 @@ async fn copy_or_move(
             });
         }
 
-        context
+        {
+            let msg_tx = msg_tx.clone();
+            context = context.on_error(move |failure| {
+                Box::pin(handle_item_error(msg_tx.clone(), failure.clone()))
+            });
+        }
+
+        let flow = context
             .recursive_copy_or_move(from_to_pairs, method)
             .await?;
 
-        Result::<OperationSelection, OperationError>::Ok(context.op_sel)
+        let (mut selection, failures) = context.into_outcome();
+        selection.moved.extend(renamed);
+        if failures.is_empty() {
+            Ok(selection)
+        } else if flow == OpFlow::Cancelled {
+            // A cancel in the replace dialog leaves the rest of the items unrun, so a list of
+            // the skipped ones alone would hide them.
+            Err(OperationError::from_state(
+                ControllerState::Cancelled,
+                &controller,
+            ))
+        } else {
+            end_with_skips(&controller, failures, selection).await
+        }
     })
     .await
     .map_err(operation_error_from_join)?
@@ -434,6 +511,9 @@ pub struct OperationSelection {
     pub ignored: Vec<PathBuf>,
     // Paths to select
     pub selected: Vec<PathBuf>,
+    // Sources a move was given that it removed: renamed whole, or moved item by item and then
+    // removed. One it kept, or copied onto another device, is not here.
+    pub moved: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -508,6 +588,11 @@ pub enum Operation {
 pub enum OperationErrorType {
     Generic(String),
     PasswordRequired,
+    /// A copy or move left these items behind and finished the rest, selecting what it did.
+    Skipped {
+        failures: Vec<item_error::ItemFailure>,
+        selection: OperationSelection,
+    },
 }
 #[derive(Clone, Debug)]
 pub struct OperationError {
@@ -556,6 +641,13 @@ impl std::fmt::Display for OperationError {
         match &self.kind {
             OperationErrorType::Generic(s) => s.fmt(f),
             OperationErrorType::PasswordRequired => f.write_str("Password required"),
+            OperationErrorType::Skipped { failures, .. } => {
+                f.write_str(&fl!("items-skipped", items = failures.len()))?;
+                for failure in failures {
+                    write!(f, "\n{}: {}", failure.path.display(), failure.message)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -768,6 +860,7 @@ impl Operation {
                         let op_sel = OperationSelection {
                             ignored: paths.clone(),
                             selected: vec![to.clone()],
+                            moved: Vec::new(),
                         };
 
                         let mut paths = paths;
@@ -1107,6 +1200,7 @@ impl Operation {
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: Vec::new(),
                         selected: vec![path],
+                        moved: Vec::new(),
                     })
                 })
             }
@@ -1126,6 +1220,7 @@ impl Operation {
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: Vec::new(),
                         selected: vec![path],
+                        moved: Vec::new(),
                     })
                 })
             }
@@ -1186,6 +1281,7 @@ impl Operation {
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: vec![from],
                         selected: vec![to],
+                        moved: Vec::new(),
                     })
                 })
             }
@@ -1212,6 +1308,7 @@ impl Operation {
                 Ok(OperationSelection {
                     ignored: Vec::new(),
                     selected: paths,
+                    moved: Vec::new(),
                 })
             }
             Self::SetExecutableAndLaunch { path } => {
@@ -1277,6 +1374,7 @@ impl Operation {
                 Ok(OperationSelection {
                     ignored: Vec::new(),
                     selected: vec![path],
+                    moved: Vec::new(),
                 })
             }
         };
@@ -1322,6 +1420,7 @@ mod tests {
     use test_log::test;
     use tokio::sync;
 
+    use super::item_error::{self, ErrorResolution};
     use super::{
         Controller, JoinError, Operation, OperationError, OperationErrorType, OperationSelection,
         ReplaceResult, operation_error_from_join,
@@ -1363,14 +1462,404 @@ mod tests {
                             .await
                             .expect("Sending a response to a replace request should succeed");
                     }
-                    _ => unreachable!(
-                        "Only [ `Message::PendingProgress`, `Message::DialogPush(DialogPage::Replace)` ] are sent from operation"
-                    ),
+                    _ => unreachable!("these copies only ask to replace an existing file"),
                 }
             }
         };
 
         future::join(handle_messages, handle_copy).await.1
+    }
+
+    /// How the user answers every prompt of an operation.
+    #[derive(Clone, Copy)]
+    struct Answers {
+        replace: ReplaceResult,
+        item_error: ErrorResolution,
+    }
+
+    impl Answers {
+        const fn skip_failed_items() -> Self {
+            Self {
+                replace: ReplaceResult::Cancel,
+                item_error: ErrorResolution::Skip(false),
+            }
+        }
+    }
+
+    /// Performs `operation` under `controller`, answering its prompts with `answers`.
+    async fn perform_answering(
+        operation: Operation,
+        controller: Controller,
+        answers: Answers,
+    ) -> Result<OperationSelection, OperationError> {
+        perform_answering_after(operation, controller, answers, || {}).await
+    }
+
+    /// Performs `operation` like `perform_answering`, calling `before_replace` before it answers
+    /// each replace prompt.
+    async fn perform_answering_after(
+        operation: Operation,
+        controller: Controller,
+        answers: Answers,
+        before_replace: impl Fn(),
+    ) -> Result<OperationSelection, OperationError> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let run = async move {
+            operation
+                .perform(&sync::Mutex::new(tx).into(), controller)
+                .await
+        };
+        let answer = async move {
+            while let Some(msg) = rx.next().await {
+                match msg {
+                    Message::DialogPush(DialogPage::Replace { tx, .. }, _) => {
+                        before_replace();
+                        tx.send(answers.replace)
+                            .await
+                            .expect("the operation waits for the replace answer");
+                    }
+                    Message::DialogPush(DialogPage::ItemError { tx, .. }, _) => tx
+                        .send(answers.item_error)
+                        .await
+                        .expect("the operation waits for the item error answer"),
+                    _ => {}
+                }
+            }
+        };
+        future::join(run, answer).await.0
+    }
+
+    /// A folder to copy holding a good file and a FIFO, which a copy cannot read, and an empty
+    /// destination folder.
+    #[cfg(unix)]
+    fn source_with_a_fifo() -> io::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+        let fs = empty_fs()?;
+        let (src, dst) = (fs.path().join("src"), fs.path().join("dst"));
+        fs::create_dir(&src)?;
+        fs::create_dir(&dst)?;
+        fs::write(src.join("good.txt"), b"good")?;
+        super::test_faults::mkfifo(&src.join("pipe"))?;
+        Ok((fs, src, dst))
+    }
+
+    fn skipped_paths(err: &OperationError) -> Vec<PathBuf> {
+        let OperationErrorType::Skipped { failures, .. } = &err.kind else {
+            panic!("expected the skipped items, got {err:?}");
+        };
+        let mut paths: Vec<_> = failures.iter().map(|f| f.path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    // A copy over a FIFO and a good file copies the file and ends listing the FIFO the user
+    // skipped, not as a plain success.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn copy_with_a_skipped_fifo_copies_the_rest_and_lists_it() -> io::Result<()> {
+        let (_fs, src, dst) = source_with_a_fifo()?;
+        let copy = Operation::Copy {
+            paths: vec![src.clone()],
+            to: dst.clone(),
+        };
+
+        let err = perform_answering(copy, Controller::default(), Answers::skip_failed_items())
+            .await
+            .expect_err("a copy that skipped an item is not a plain success");
+
+        assert_eq!(fs::read(dst.join("src/good.txt"))?, b"good");
+        assert_eq!(skipped_paths(&err), [src.join("pipe")]);
+        Ok(())
+    }
+
+    // Cancel in the item error dialog ends the operation as cancelled, not failed.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn cancel_from_the_dialog_ends_cancelled() -> io::Result<()> {
+        let (_fs, src, dst) = source_with_a_fifo()?;
+        let controller = Controller::default();
+        let answers = Answers {
+            item_error: ErrorResolution::Cancel,
+            ..Answers::skip_failed_items()
+        };
+
+        let result = perform_answering(
+            Operation::Copy {
+                paths: vec![src],
+                to: dst,
+            },
+            controller.clone(),
+            answers,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(controller.is_cancelled(), "a cancel was reported as failed");
+        Ok(())
+    }
+
+    // An operation that skipped items ends failed, listing each skipped path with its error,
+    // and selects what it did copy.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn skipped_items_end_the_operation_with_their_list() -> io::Result<()> {
+        let (_fs, src, dst) = source_with_a_fifo()?;
+        fs::write(src.join("onto-folder"), b"file")?;
+        fs::create_dir_all(dst.join("src/onto-folder"))?;
+        let controller = Controller::default();
+
+        let err = perform_answering(
+            Operation::Copy {
+                paths: vec![src.clone()],
+                to: dst.clone(),
+            },
+            controller.clone(),
+            Answers::skip_failed_items(),
+        )
+        .await
+        .expect_err("a copy that skipped items is not a plain success");
+
+        assert!(controller.is_failed());
+        assert_eq!(
+            skipped_paths(&err),
+            [src.join("onto-folder"), src.join("pipe")]
+        );
+        let OperationErrorType::Skipped {
+            failures,
+            selection,
+        } = &err.kind
+        else {
+            unreachable!("skipped_paths checked the kind");
+        };
+        assert!(failures.iter().all(|failure| !failure.message.is_empty()));
+        assert_eq!(selection.selected, [dst.join("src")]);
+        Ok(())
+    }
+
+    /// A copy of a folder holding a FIFO, then of a file that clashes with one already at the
+    /// destination: an item error comes before the replace prompt of the copy's last item.
+    #[cfg(unix)]
+    fn skipped_item_then_last_item_replace() -> io::Result<(tempfile::TempDir, Operation)> {
+        let (fs, src, dst) = source_with_a_fifo()?;
+        let clash = fs.path().join("clash.txt");
+        fs::write(&clash, b"source")?;
+        fs::write(dst.join("clash.txt"), b"existing")?;
+        let copy = Operation::Copy {
+            paths: vec![src, clash],
+            to: dst,
+        };
+        Ok((fs, copy))
+    }
+
+    fn assert_ended_cancelled(
+        result: Result<OperationSelection, OperationError>,
+        controller: &Controller,
+    ) {
+        let err = result.expect_err("a cancelled copy is not a success");
+        assert!(
+            !matches!(err.kind, OperationErrorType::Skipped { .. }),
+            "a cancelled copy ended listing its skips: {err:?}"
+        );
+        assert!(controller.is_cancelled(), "a cancel was reported as failed");
+    }
+
+    // Cancel in the replace dialog, after an earlier item was skipped, ends the operation as
+    // cancelled, not as a copy that skipped items.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn replace_cancel_after_a_skipped_item_ends_cancelled() -> io::Result<()> {
+        let (_fs, copy) = skipped_item_then_last_item_replace()?;
+        let controller = Controller::default();
+        let answers = Answers {
+            replace: ReplaceResult::Cancel,
+            ..Answers::skip_failed_items()
+        };
+
+        let result = perform_answering(copy, controller.clone(), answers).await;
+
+        assert_ended_cancelled(result, &controller);
+        Ok(())
+    }
+
+    // A cancel made during the last item of a copy that skipped items ends it as cancelled: no
+    // later item's check sees it, so the ending must.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn cancel_during_the_last_item_after_a_skip_ends_cancelled() -> io::Result<()> {
+        let (_fs, copy) = skipped_item_then_last_item_replace()?;
+        let controller = Controller::default();
+        let canceller = controller.clone();
+        let answers = Answers {
+            replace: ReplaceResult::Skip(false),
+            ..Answers::skip_failed_items()
+        };
+
+        let result =
+            perform_answering_after(copy, controller.clone(), answers, || canceller.cancel()).await;
+
+        assert_ended_cancelled(result, &controller);
+        Ok(())
+    }
+
+    // Retry skipped of a move, once the cause is gone, moves what was skipped and removes the
+    // source folders the first move had to keep for it.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn retry_skipped_of_a_move_leaves_no_source_folder() -> io::Result<()> {
+        let (_fs, src, dst) = source_with_a_fifo()?;
+        // A folder already at the destination makes the move go item by item, as a move onto
+        // another device does, instead of renaming the source whole.
+        fs::create_dir(dst.join("src"))?;
+        let first_move = Operation::Move {
+            paths: vec![src.clone()],
+            to: dst.clone(),
+            cross_device_copy: false,
+        };
+        let err = perform_answering(
+            first_move.clone(),
+            Controller::default(),
+            Answers::skip_failed_items(),
+        )
+        .await
+        .expect_err("a move that skipped an item is not a plain success");
+        // The user replaces what could not be moved with a file that can be.
+        fs::remove_file(src.join("pipe"))?;
+        fs::write(src.join("pipe"), b"pipe")?;
+        let OperationErrorType::Skipped { failures, .. } = &err.kind else {
+            panic!("expected the skipped items, got {err:?}");
+        };
+
+        let retries = item_error::retry_operations(&first_move, failures);
+        assert_eq!(retries.len(), 1);
+        for retry in retries {
+            perform_answering(retry, Controller::default(), Answers::skip_failed_items())
+                .await
+                .expect("the retry moves what was skipped");
+        }
+
+        assert!(!src.exists(), "the source folder was left behind");
+        assert_eq!(fs::read(dst.join("src/pipe"))?, b"pipe");
+        assert_eq!(fs::read(dst.join("src/good.txt"))?, b"good");
+        Ok(())
+    }
+
+    // A move keeps a file the user chose not to replace in its source, and with it every folder
+    // that holds it; the other files still move and the move ends as a success.
+    #[test(compio::test)]
+    async fn move_with_a_replace_skip_keeps_its_source_and_folder() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let source = fs.path().join("source");
+        let dest = fs.path().join("dest");
+        fs::create_dir_all(source.join("outer/inner"))?;
+        fs::create_dir_all(dest.join("outer/inner"))?;
+        fs::write(source.join("outer/inner/conflict.txt"), b"source")?;
+        fs::write(source.join("outer/inner/free.txt"), b"free")?;
+        fs::write(dest.join("outer/inner/conflict.txt"), b"existing")?;
+
+        perform_answering(
+            Operation::Move {
+                paths: vec![source.join("outer")],
+                to: dest.clone(),
+                cross_device_copy: false,
+            },
+            Controller::default(),
+            Answers {
+                replace: ReplaceResult::Skip(false),
+                item_error: ErrorResolution::Cancel,
+            },
+        )
+        .await
+        .expect("a move whose only skips are replace skips succeeds");
+
+        assert_eq!(
+            fs::read(source.join("outer/inner/conflict.txt"))?,
+            b"source"
+        );
+        assert_eq!(
+            fs::read(dest.join("outer/inner/conflict.txt"))?,
+            b"existing"
+        );
+        assert_eq!(fs::read(dest.join("outer/inner/free.txt"))?, b"free");
+        assert!(!source.join("outer/inner/free.txt").exists());
+        Ok(())
+    }
+
+    // A move reports as moved only the sources it removed: one renamed whole and one moved item by
+    // item, not a folder it kept for a file the user chose not to replace, nor such a file.
+    #[test(compio::test)]
+    async fn a_move_reports_as_moved_only_the_sources_it_removed() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let (src, dst) = (fs.path().join("src"), fs.path().join("dst"));
+        for folder in ["renamed", "walked", "kept"] {
+            fs::create_dir_all(src.join(folder))?;
+            fs::write(src.join(folder).join("free.txt"), b"free")?;
+        }
+        // A folder already at the destination makes the move go item by item.
+        fs::create_dir_all(dst.join("walked"))?;
+        fs::create_dir_all(dst.join("kept"))?;
+        for clash in ["kept/conflict.txt", "clash.txt"] {
+            fs::write(src.join(clash), b"source")?;
+            fs::write(dst.join(clash), b"existing")?;
+        }
+        let paths = ["renamed", "walked", "kept", "clash.txt"].map(|name| src.join(name));
+
+        let selection = perform_answering(
+            Operation::Move {
+                paths: paths.to_vec(),
+                to: dst.clone(),
+                cross_device_copy: false,
+            },
+            Controller::default(),
+            Answers {
+                replace: ReplaceResult::Skip(false),
+                item_error: ErrorResolution::Cancel,
+            },
+        )
+        .await
+        .expect("a move whose only skips are replace skips succeeds");
+
+        let mut moved = selection.moved;
+        moved.sort();
+        assert_eq!(moved, [src.join("renamed"), src.join("walked")]);
+        assert_eq!(fs::read(src.join("kept/conflict.txt"))?, b"source");
+        assert_eq!(fs::read(src.join("clash.txt"))?, b"source");
+        Ok(())
+    }
+
+    // A drag on one drive that skips an item reports as moved each source it removed, whether
+    // renamed whole or moved item by item, and not the one still holding the skipped item.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_drag_that_skipped_an_item_reports_the_sources_it_removed() -> io::Result<()> {
+        let (fs, src, dst) = source_with_a_fifo()?;
+        let (renamed, walked) = (fs.path().join("renamed"), fs.path().join("walked"));
+        for folder in [&renamed, &walked] {
+            fs::create_dir(folder)?;
+            fs::write(folder.join("a.txt"), b"a")?;
+        }
+        // A folder already at the destination makes the move go item by item instead of
+        // renaming the source whole.
+        fs::create_dir(dst.join("walked"))?;
+        fs::create_dir(dst.join("src"))?;
+        let drag = Operation::Move {
+            paths: vec![renamed.clone(), walked.clone(), src.clone()],
+            to: dst.clone(),
+            cross_device_copy: true,
+        };
+
+        let err = perform_answering(drag, Controller::default(), Answers::skip_failed_items())
+            .await
+            .expect_err("a drag that skipped an item is not a plain success");
+
+        assert_eq!(skipped_paths(&err), [src.join("pipe")]);
+        let OperationErrorType::Skipped { selection, .. } = &err.kind else {
+            unreachable!("skipped_paths checked the kind");
+        };
+        let mut moved = selection.moved.clone();
+        moved.sort();
+        assert_eq!(moved, [renamed.clone(), walked.clone()]);
+        assert!(!renamed.exists() && !walked.exists());
+        assert!(src.join("pipe").exists());
+        Ok(())
     }
 
     async fn compress_existing_target(archive_type: crate::app::ArchiveType) -> io::Result<()> {

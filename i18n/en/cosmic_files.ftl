@@ -132,6 +132,10 @@ apply-to-all = Apply to all
 keep-both = Keep both
 skip = Skip
 
+## Item Error Dialog
+item-error-title = Can't copy or move "{$filename}"
+retry = Retry
+
 ## Set as Executable and Launch Dialog
 set-executable-and-launch = Set as executable and launch
 set-executable-and-launch-description = Do you want to set "{$name}" as executable and launch it?
@@ -213,6 +217,12 @@ progress-failed = {$percent}%, failed
 progress-paused = {$percent}%, paused
 failed = Failed
 complete = Complete
+items-skipped-title = Some items were skipped
+items-skipped = {$items} {$items ->
+        [one] item was
+        *[other] items were
+    } skipped
+retry-skipped = Retry skipped
 compressing = Compressing {$items} {$items ->
         [one] item
         *[other] items
