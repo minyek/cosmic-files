@@ -76,6 +76,28 @@ This fork follows the `fork-upstream-pr-workflow` skill, with the three differen
   commit messages gives, without the skill's `type(scope):` prefix, as decision D11 of the history
   rebuild set it for every issue commit. Everything else in the skill applies.
 
+## Per-issue defaults
+
+For every fix or feature except fork tooling (Fork tooling is exempt, above), do these without being
+asked (user's answer of 2026-12-11; the "Upstream contributions" note under Project memory holds the
+rule they serve):
+
+- **Open the issue first.** Before the work starts, open the fork issue on `minyek/cosmic-files`,
+  labelled `bug` or `enhancement`, with the sections Problem, Cause, Fix (proposed), Acceptance
+  criteria and Tests. Leave out a section that you cannot fill yet.
+- **README lines on the issue's branch.** On the issue's own branch, add the issue's README lines
+  under `### Bug fixes` or `### New features and improvements`, each linked
+  `([#N](https://github.com/minyek/cosmic-files/issues/N))`. They land with the fix in the records
+  commit. Never add them to `master` before the fix.
+- **Follow-up issues.** Open a fork issue for each defect or sibling case that you find and this
+  issue does not fix; related cases may share one. For a case that the design finds, open the issue
+  before the implementation starts. In each issue that needs this issue's work, write
+  `Builds on minyek/cosmic-files#N`.
+- **Close after landing.** When the issue's commits are on `origin`'s `master`, comment on the issue
+  with the code and records commits and the follow-up issues, then close the issue. The commits are
+  there when `scripts/land.sh --push` pushed them, or, after it reported a rejected push, when they
+  are landed again (the skill's Landing on fork `main`, step 7).
+
 ## Syncing from upstream
 
 `/sync-upstream` rebases `master` onto `upstream/master`, which keeps it upstream plus one commit per
