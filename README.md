@@ -78,6 +78,9 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 - The file picker shows an error when it cannot create a folder. ([#47](https://github.com/minyek/cosmic-files/issues/47))
 - Every "Delete permanently" menu entry deletes permanently, and holding Shift offers it in every menu, matching Shift+Delete. ([#54](https://github.com/minyek/cosmic-files/issues/54))
 - Files the Trash cannot take, on network mounts or in a folder opened from the Trash, read "Delete permanently" in every menu, and the Delete key no longer moves trashed files back into the Trash. ([#55](https://github.com/minyek/cosmic-files/issues/55))
+- A copy or move cancelled while a file is being copied is reported as cancelled, not failed. ([#63](https://github.com/minyek/cosmic-files/issues/63))
+- A move that skips a file keeps that file and its folder in the source, instead of failing to remove the folder. ([#63](https://github.com/minyek/cosmic-files/issues/63))
+- Favorites follow only what a move removed: a file or folder a move keeps, such as one dragged onto another drive or one holding a file you chose not to replace, keeps its favorites instead of their pointing at the destination. ([#63](https://github.com/minyek/cosmic-files/issues/63))
 
 #### Other fixes
 
@@ -98,6 +101,7 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 
 - Symlinked folders carry a link badge in list, grid and compact views and while dragging, so a link can be told from a real folder. ([#2](https://github.com/minyek/cosmic-files/issues/2))
 - The failed-operations dialog has a Copy to clipboard button for its error text. ([#41](https://github.com/minyek/cosmic-files/issues/41))
+- A copy or move that meets a file or folder it cannot read or write asks whether to retry, skip or cancel, and carries on with the rest, instead of stopping. "Apply to all" skips every later failure of that operation, and the operation ends by listing what it skipped, with a button to try those again. A drag onto another drive lists the source folders it keeps, without trying them again. ([#63](https://github.com/minyek/cosmic-files/issues/63))
 
 #### Performance
 

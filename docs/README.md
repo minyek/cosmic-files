@@ -7,6 +7,7 @@
 - [Completed local-improvement acceptance](reports/2026-10-02-acceptance-closure.md)
 - [Independent closure review](reports/2026-10-02-closure-review.md)
 - [History rebuild: spec](archive/history-rebuild/history-rebuild-spec.md), [plan](archive/history-rebuild/history-rebuild-plan.md) and [commit map](archive/history-rebuild/history-rebuild-map.md), with its inventory and checkers
+- [Copy and move item errors: spec](archive/copy-move-item-errors/copy-move-item-errors-spec.md) and [plan](archive/copy-move-item-errors/copy-move-item-errors-plan.md)
 
 Keep active requirements and plans in `requirements/` and `plans/`. Move them
 under `archive/<topic>/` when their acceptance is complete; preserve filenames
