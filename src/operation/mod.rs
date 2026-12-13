@@ -38,10 +38,19 @@ use self::recursive::{Context, Method, OpFlow};
 pub mod recursive;
 
 /// Builds the item shown for one side of a replace prompt, on compio's blocking pool because
-/// `item_from_path` stats the path and would otherwise stall the executor on a slow mount.
+/// it stats the path and would otherwise stall the executor on a slow mount. A symlink whose
+/// target cannot be read is shown as the link itself.
 async fn build_replace_item(path: PathBuf) -> Option<Box<crate::item::Item>> {
-    match compio::runtime::spawn_blocking(move || {
-        crate::item::item_from_path(path, IconSizes::default())
+    match compio::runtime::spawn_blocking(move || -> Result<crate::item::Item, String> {
+        let name = crate::item::get_filename_from_path(&path)?;
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed to read metadata for {}: {}", path.display(), err))?;
+        Ok(crate::item::item_from_entry(
+            path,
+            name,
+            metadata,
+            IconSizes::default(),
+        ))
     })
     .await
     {
@@ -260,7 +269,9 @@ async fn copy_or_move(
                 from_to_pairs_iter
                     .map(|(from, to)| async move {
                         //TODO: show replace dialog here?
-                        if to.exists() {
+                        // A rename replaces whatever holds the name, so the item is moved by the
+                        // path that asks.
+                        if name_is_taken(&to) {
                             return ControlFlow::Continue((from, to));
                         }
 
@@ -405,6 +416,11 @@ impl Display for SyncError {
 
 impl std::error::Error for SyncError {}
 
+/// Whether something already holds `path`'s name: a symlink does even when it dangles.
+fn name_is_taken(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
 pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
     // List of compound extensions to check
     const COMPOUND_EXTENSIONS: &[&str] = &[
@@ -463,7 +479,7 @@ pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
 
             to.push(&new_name);
 
-            if !matches!(to.try_exists(), Ok(true)) {
+            if !name_is_taken(&to) {
                 break;
             }
             // Continue if a copy with index exists
@@ -1662,6 +1678,102 @@ mod tests {
         assert!(controller.is_cancelled(), "a cancel was reported as failed");
     }
 
+    // A copy onto a name that is a dangling symlink shows the replace prompt, as for a file,
+    // and Replace puts the copied file in the link's place.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn copy_onto_a_dangling_symlink_shows_the_replace_prompt() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src.txt"), root.path().join("dst"));
+        fs::write(&src, b"source")?;
+        fs::create_dir(&dst)?;
+        std::os::unix::fs::symlink(root.path().join("missing"), dst.join("src.txt"))?;
+        let prompts = std::cell::Cell::new(0);
+        let copy = Operation::Copy {
+            paths: vec![src],
+            to: dst.clone(),
+        };
+        let answers = Answers {
+            replace: ReplaceResult::Replace(false),
+            ..Answers::skip_failed_items()
+        };
+
+        let result = perform_answering_after(copy, Controller::default(), answers, || {
+            prompts.set(prompts.get() + 1);
+        })
+        .await;
+
+        result.expect("the copy replaces the link");
+        assert_eq!(prompts.get(), 1);
+        assert_eq!(fs::read(dst.join("src.txt"))?, b"source");
+        Ok(())
+    }
+
+    // A folder moved to a free name on the same drive is renamed whole: a FIFO inside it moves
+    // with it, and nothing is asked.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_folder_moved_to_a_free_name_is_renamed_whole() -> io::Result<()> {
+        use std::os::unix::fs::FileTypeExt;
+        let (_root, src, dst) = source_with_a_fifo()?;
+        let moving = Operation::Move {
+            paths: vec![src.clone()],
+            to: dst.clone(),
+            cross_device_copy: false,
+        };
+        let answers = Answers {
+            replace: ReplaceResult::Cancel,
+            item_error: ErrorResolution::Cancel,
+        };
+
+        let selection = perform_answering(moving, Controller::default(), answers)
+            .await
+            .expect("a folder renamed whole moves without a prompt");
+
+        assert_eq!(selection.moved, [src.clone()]);
+        assert!(
+            fs::symlink_metadata(dst.join("src/pipe"))?
+                .file_type()
+                .is_fifo()
+        );
+        assert!(!src.exists());
+        Ok(())
+    }
+
+    // A move onto a name that is a dangling symlink asks before replacing it, and Skip leaves
+    // both the link and the source as they were.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn move_onto_a_dangling_symlink_shows_the_replace_prompt() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src.txt"), root.path().join("dst"));
+        fs::write(&src, b"source")?;
+        fs::create_dir(&dst)?;
+        let missing = root.path().join("missing");
+        std::os::unix::fs::symlink(&missing, dst.join("src.txt"))?;
+        let prompts = std::cell::Cell::new(0);
+        let moving = Operation::Move {
+            paths: vec![src.clone()],
+            to: dst.clone(),
+            cross_device_copy: false,
+        };
+        let answers = Answers {
+            replace: ReplaceResult::Skip(false),
+            ..Answers::skip_failed_items()
+        };
+
+        let result = perform_answering_after(moving, Controller::default(), answers, || {
+            prompts.set(prompts.get() + 1);
+        })
+        .await;
+
+        result.expect("skipping the replace ends the move without an error");
+        assert_eq!(prompts.get(), 1);
+        assert_eq!(fs::read_link(dst.join("src.txt"))?, missing);
+        assert_eq!(fs::read(&src)?, b"source");
+        Ok(())
+    }
+
     // Cancel in the replace dialog, after an earlier item was skipped, ends the operation as
     // cancelled, not as a copy that skipped items.
     #[cfg(unix)]
@@ -2470,6 +2582,30 @@ mod tests {
         let expected = path.join(format!("foo ({} 1).txt", fl!("copy_noun")));
         assert!(expected.exists(), "File should have been duplicated");
 
+        Ok(())
+    }
+
+    // A duplicate skips a name that a dangling symlink holds, as it skips a name a file holds,
+    // and leaves the link as it was.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn duplicate_skips_a_name_held_by_a_dangling_symlink() -> io::Result<()> {
+        let root = empty_fs()?;
+        let path = root.path();
+        let base_path = path.join("foo.txt");
+        File::create(&base_path)?;
+        let link = path.join(format!("foo ({} 1).txt", fl!("copy_noun")));
+        std::os::unix::fs::symlink(path.join("missing"), &link)?;
+
+        operation_copy(vec![base_path], path.to_owned())
+            .await
+            .expect("Copy operation should have succeeded");
+
+        assert!(
+            path.join(format!("foo ({} 2).txt", fl!("copy_noun")))
+                .is_file()
+        );
+        assert_eq!(fs::read_link(&link)?, path.join("missing"));
         Ok(())
     }
 

@@ -19,7 +19,7 @@ use std::error::Error;
 use std::fs;
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -196,6 +196,7 @@ impl Context {
                         cleanup: Cell::new(false),
                     }),
                     is_cleanup: false,
+                    to_created: false,
                 };
                 if matches!(method, Method::Move { .. })
                     && let Some(cleanup_op) = op.move_cleanup_op()
@@ -219,7 +220,7 @@ impl Context {
                 matches!(
                     op.kind,
                     OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
-                ) && op.to.is_file()
+                ) && is_conflict(&op.to)
             })
             .count();
 
@@ -458,6 +459,14 @@ pub struct Op {
     pub to: PathBuf,
     pub skipped: Rc<Skip>,
     pub is_cleanup: bool,
+    /// Whether the running copy created `to`, so that only a copy that made it removes it.
+    to_created: bool,
+}
+
+/// Whether `path` holds what a copy offers to replace: a file, or a symlink, which `is_file`
+/// does not report when it dangles or points at a folder.
+fn is_conflict(path: &Path) -> bool {
+    path.is_file() || path.is_symlink()
 }
 
 impl Op {
@@ -474,6 +483,7 @@ impl Op {
             to: self.to.clone(),
             skipped: self.skipped.clone(),
             is_cleanup: true,
+            to_created: false,
         })
     }
 
@@ -499,8 +509,8 @@ impl Op {
         match self.kind {
             OpKind::Copy => return self.run_inner_copy(ctx, progress).await,
             OpKind::Move { cross_device_copy } => {
-                // Remove `to` if overwriting and it is an existing file
-                if self.to.is_file() {
+                // Remove `to` if overwriting and it is an existing file or symlink
+                if is_conflict(&self.to) {
                     match ctx.replace(self).await? {
                         ControlFlow::Continue(to) => {
                             self.to = to;
@@ -547,8 +557,8 @@ impl Op {
                     .context("failed to remove folder")?;
             }
             OpKind::Symlink { ref target } => {
-                // Remove `to` if overwriting and it is an existing file
-                if self.to.is_file() {
+                // Remove `to` if overwriting and it is an existing file or symlink
+                if is_conflict(&self.to) {
                     match ctx.replace(self).await? {
                         ControlFlow::Continue(to) => {
                             self.to = to;
@@ -582,9 +592,10 @@ impl Op {
         progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
         crate::operation::actively_writing_add(self.to.clone());
+        self.to_created = false;
         let result = self.copy(ctx, progress).await;
 
-        if result.is_err() {
+        if result.is_err() && self.to_created {
             _ = compio::fs::remove_file(&self.to).await;
         }
 
@@ -597,8 +608,8 @@ impl Op {
         ctx: &mut Context,
         mut progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
-        // Remove `to` if overwriting and it is an existing file
-        if self.to.is_file() {
+        // Remove `to` if overwriting and it is an existing file or symlink
+        if is_conflict(&self.to) {
             match ctx.replace(self).await? {
                 ControlFlow::Continue(to) => {
                     self.to = to;
@@ -626,24 +637,30 @@ impl Op {
             }
         );
 
+        if to_file_open_result.is_ok() {
+            self.to_created = true;
+        }
         let from_file = from_file_open_result?;
 
         let mut to_file = match to_file_open_result {
             Ok(file) => file,
-            #[cfg(not(feature = "gvfs"))]
-            Err(why) => {
-                _ = from_file.close().await;
-                return Err(why)
-                    .with_context(|| format!("failed to open {} for writing", self.to.display()))
-                    .map_err(Into::into);
-            }
+            // gio replaces `to`, so it is a fallback only where nothing stands there: a `to` that
+            // is neither a file nor a symlink, or that appeared after the conflict check, is not
+            // this copy's to replace.
             #[cfg(feature = "gvfs")]
-            Err(_why) => {
+            Err(why) if why.kind() != std::io::ErrorKind::AlreadyExists => {
                 _ = from_file.close().await;
+                self.to_created = true;
                 return self
                     .gio_file_copy(ctx, progress)
                     .await
                     .map(|()| OpResult::continue_with(None))
+                    .map_err(Into::into);
+            }
+            Err(why) => {
+                _ = from_file.close().await;
+                return Err(why)
+                    .with_context(|| format!("failed to open {} for writing", self.to.display()))
                     .map_err(Into::into);
             }
         };
@@ -910,6 +927,9 @@ async fn run_pausable<T>(
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod destination_symlink_tests;
 
 #[cfg(test)]
 mod item_error_tests;
