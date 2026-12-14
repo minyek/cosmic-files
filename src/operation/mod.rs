@@ -1368,7 +1368,10 @@ impl Operation {
                         .check()
                         .await
                         .map_err(|s| OperationError::from_state(s, &controller))?;
-                    compio::fs::File::create(&path)
+                    compio::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
                         .await
                         .map_err(|e| OperationError::from_err(e, &controller))?;
                     Result::<_, OperationError>::Ok(OperationSelection {
@@ -3642,6 +3645,24 @@ mod tests {
         assert_eq!(fs::read_link(&link)?, fs.path().join("missing"));
         let extracted = fs.path().join(format!("archive ({} 1)", fl!("copy_noun")));
         assert_eq!(fs::read_to_string(extracted.join("FileB"))?, "b");
+        Ok(())
+    }
+
+    // A new file never empties a file that already has its name: it fails and leaves it as it
+    // was.
+    #[test(compio::test)]
+    async fn a_new_file_leaves_a_file_of_the_same_name_as_it_was() -> io::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("notes.txt");
+        fs::write(&path, "kept")?;
+
+        let (tx, _rx) = mpsc::channel(1);
+        let result = Operation::NewFile { path: path.clone() }
+            .perform(&sync::Mutex::new(tx).into(), Controller::default())
+            .await;
+
+        assert!(result.is_err(), "a new file over an existing one must fail");
+        assert_eq!(fs::read_to_string(&path)?, "kept");
         Ok(())
     }
 
