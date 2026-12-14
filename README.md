@@ -98,6 +98,8 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 - Cancelling the Replace dialog during a copy or move ends it as cancelled instead of completed. ([#65](https://github.com/minyek/cosmic-files/issues/65))
 - A copy that runs through gio (a phone or other gvfs location) is shown as not pausable instead of appearing paused while it carries on, and a failure of gio's copy thread fails that copy instead of crashing the file operations. ([#58](https://github.com/minyek/cosmic-files/issues/58))
 - Copying or moving a folder onto a name that is a symbolic link asks whether to replace the link, instead of filling the folder it points at, and extracting an archive skips a folder name that a broken symbolic link holds. ([#72](https://github.com/minyek/cosmic-files/issues/72))
+- A move no longer replaces a file or folder that appears at its destination while the move runs: it asks instead (on filesystems that can refuse to replace). ([#73](https://github.com/minyek/cosmic-files/issues/73))
+- Moving two items with the same name into one folder asks before the second replaces the first, and a move asks when another program creates a file or folder at its destination while it runs, on filesystems that can refuse to replace one (not NFS). ([#73](https://github.com/minyek/cosmic-files/issues/73))
 
 ### New features and improvements
 
