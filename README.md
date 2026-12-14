@@ -108,6 +108,7 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 - Symlinked folders carry a link badge in list, grid and compact views and while dragging, so a link can be told from a real folder. ([#2](https://github.com/minyek/cosmic-files/issues/2))
 - The failed-operations dialog has a Copy to clipboard button for its error text. ([#41](https://github.com/minyek/cosmic-files/issues/41))
 - A copy or move that meets a file or folder it cannot read or write asks whether to retry, skip or cancel, and carries on with the rest, instead of stopping. "Apply to all" skips every later failure of that operation, and the operation ends by listing what it skipped, with a button to try those again. A drag onto another drive lists the source folders it keeps, without trying them again. ([#63](https://github.com/minyek/cosmic-files/issues/63))
+- Moving to the Trash, deleting permanently, deleting from the Trash and restoring ask whether to retry, skip or cancel when an item fails, and carry on with the rest, instead of stopping at the first one. "Apply to all" skips every later failure of that operation, and the operation ends by listing what it skipped, with a button to try those again. ([#68](https://github.com/minyek/cosmic-files/issues/68))
 
 #### Performance
 
