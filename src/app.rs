@@ -191,6 +191,28 @@ fn failed_operations_title<C>(
     }
 }
 
+/// A delete to the Trash as it finished: only what went to the Trash, which the toast counts and
+/// Undo restores, or a permanent delete when the user deleted every item for good instead.
+fn without_permanent_deletes(operation: Operation, deleted: &[PathBuf]) -> Operation {
+    match operation {
+        Operation::Delete { paths } if !deleted.is_empty() => {
+            let trashed: Vec<PathBuf> = paths
+                .iter()
+                .filter(|path| !deleted.contains(path))
+                .cloned()
+                .collect();
+            if trashed.is_empty() {
+                Operation::PermanentlyDelete {
+                    paths: paths.into(),
+                }
+            } else {
+                Operation::Delete { paths: trashed }
+            }
+        }
+        other => other,
+    }
+}
+
 /// The dialog title for an item that an operation of the kind `action` could not process.
 fn item_error_title(action: &ItemAction, filename: &str) -> String {
     match action {
@@ -1783,6 +1805,7 @@ impl App {
             op_sel.ignored.extend(op_sel_pending.ignored);
             op_sel.selected.extend(op_sel_pending.selected);
             if let Some((op, _)) = self.pending_operations.remove(&id) {
+                let op = without_permanent_deletes(op, &op_sel_pending.deleted);
                 // Show toast for some operations
                 if let Some(description) = op.toast() {
                     if let Operation::Delete { ref paths } = op {
@@ -7109,11 +7132,18 @@ impl Application for App {
                     || failure.path.to_string_lossy(),
                     |name| name.to_string_lossy(),
                 );
-                widget::dialog()
+                let mut dialog = widget::dialog()
                     .title(item_error_title(&failure.action, &filename))
                     .body(failure.message.clone())
                     .icon(icon::from_name("dialog-error").size(64))
-                    .control(widget::text::body(failure.path.display().to_string()))
+                    .control(widget::text::body(failure.path.display().to_string()));
+                if failure.action.offers_delete_permanently() {
+                    dialog = dialog.control(
+                        widget::button::destructive(fl!("delete-permanently"))
+                            .on_press(Message::ItemErrorResult(ErrorResolution::DeletePermanently)),
+                    );
+                }
+                dialog
                     .control(
                         widget::checkbox(*apply_to_all)
                             .label(fl!("apply-to-all"))
@@ -8543,6 +8573,84 @@ mod tests {
             paths: paths.iter().map(PathBuf::from).collect(),
             to: PathBuf::from(to),
         }
+    }
+
+    // A delete's toast counts and undoes only what went to the Trash, and a delete whose items
+    // were all deleted for good is a permanent delete.
+    #[test]
+    fn a_delete_finishes_as_what_it_did() {
+        let (a, b) = (PathBuf::from("/home/a"), PathBuf::from("/home/b"));
+        let delete = |paths: &[&PathBuf]| Operation::Delete {
+            paths: paths.iter().map(|path| (*path).clone()).collect(),
+        };
+
+        assert_eq!(
+            super::without_permanent_deletes(delete(&[&a, &b]), &[b.clone()]),
+            delete(&[&a])
+        );
+        assert_eq!(
+            super::without_permanent_deletes(delete(&[&a, &b]), &[]),
+            delete(&[&a, &b])
+        );
+        assert_eq!(
+            super::without_permanent_deletes(delete(&[&a]), &[a.clone()]),
+            Operation::PermanentlyDelete {
+                paths: vec![a.clone()].into()
+            }
+        );
+    }
+
+    // A finished delete keeps in its history entry, which its toast and Undo also read, only what
+    // went to the Trash; what the user deleted for good there is left out.
+    #[tokio::test]
+    async fn a_finished_delete_records_only_what_went_to_the_trash() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let (trashed, deleted) = (PathBuf::from("/home/a"), PathBuf::from("/home/b"));
+        let id = 7;
+        app.pending_operations.insert(
+            id,
+            (
+                Operation::Delete {
+                    paths: vec![trashed.clone(), deleted.clone()],
+                },
+                Controller::default(),
+            ),
+        );
+
+        let _ = app.update(super::Message::PendingComplete(
+            id,
+            OperationSelection {
+                deleted: vec![deleted],
+                ..OperationSelection::default()
+            },
+        ));
+
+        assert_eq!(
+            app.complete_operations.get(&id),
+            Some(&Operation::Delete {
+                paths: vec![trashed]
+            })
+        );
+        Ok(())
+    }
+
+    // Only a delete to the Trash offers to delete the item for good.
+    #[test]
+    fn only_a_delete_to_the_trash_offers_delete_permanently() {
+        let item = crate::trash::TrashItem::for_test(
+            PathBuf::from("/trash/files/doc"),
+            PathBuf::from("/home/doc"),
+            crate::trash::TrashItemSize::Entries(0),
+        );
+        let offered = |action: ItemAction| action.offers_delete_permanently();
+
+        assert!(offered(ItemAction::Delete));
+        assert!(!offered(ItemAction::CopyMove));
+        assert!(!offered(ItemAction::PermanentlyDelete));
+        assert!(!offered(ItemAction::DeleteFromTrash(item.clone())));
+        assert!(!offered(ItemAction::Restore(item)));
     }
 
     // The dialog names what the operation was doing to the item.

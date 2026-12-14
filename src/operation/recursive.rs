@@ -158,7 +158,7 @@ impl Context {
                     Ok(entry) => entry,
                     Err(failure) => {
                         match self.answer(&failure).await? {
-                            Answer::Retry => walk.retry(&failure),
+                            Answer::Retry | Answer::DeletePermanently => walk.retry(&failure),
                             Answer::Skip => self.policy.skip_tree(failure),
                         }
                         continue;
@@ -230,7 +230,8 @@ impl Context {
                     ..item_error::classify(err, &op.from, &op.to)?
                 };
                 match self.answer(&failure).await? {
-                    Answer::Retry => {}
+                    // A copy or move never offers Delete permanently.
+                    Answer::Retry | Answer::DeletePermanently => {}
                     Answer::Skip => {
                         op.skipped.cleanup.set(true);
                         if matches!(op.kind, OpKind::Mkdir) {

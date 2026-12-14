@@ -18,6 +18,9 @@ pub enum ErrorResolution {
     /// Leaves the item where it is; `true` also leaves every later failing item of the
     /// operation without asking.
     Skip(bool),
+    /// Deletes the item for good instead of moving it to the Trash; only a Delete offers it, and
+    /// any other action takes it as Retry.
+    DeletePermanently,
     Cancel,
 }
 
@@ -30,6 +33,14 @@ pub enum ItemAction {
     /// Deleting a trashed item for good; the item itself tells two trashed copies of one path apart.
     DeleteFromTrash(TrashItem),
     Restore(TrashItem),
+}
+
+impl ItemAction {
+    /// Whether a failure of this action may be answered Delete permanently: only a delete to the
+    /// Trash, the one action the Trash itself can fail.
+    pub(crate) fn offers_delete_permanently(&self) -> bool {
+        matches!(self, Self::Delete)
+    }
 }
 
 /// An item an operation could not process.
@@ -62,6 +73,15 @@ impl ItemFailure {
 pub enum Answer {
     Retry,
     Skip,
+    DeletePermanently,
+}
+
+/// How an attempt treats its item: as the operation does, or, after the user chose it for a
+/// delete the Trash could not take, by deleting it for good.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttemptMode {
+    Normal,
+    Permanently,
 }
 
 pub trait OnError:
@@ -92,6 +112,7 @@ pub async fn answer_item_error(
         .map_err(|s| OperationError::from_state(s, controller))?;
     match resolution {
         ErrorResolution::Retry => Ok(Answer::Retry),
+        ErrorResolution::DeletePermanently => Ok(Answer::DeletePermanently),
         ErrorResolution::Skip(apply_to_all) => {
             if apply_to_all {
                 policy.choose_skip_all();
@@ -106,7 +127,9 @@ pub async fn answer_item_error(
 }
 
 /// Runs `attempt` on the item at `path` until it succeeds, which returns `true`, or the user skips
-/// it, which returns `false`. A cancel ends the operation: one made before an attempt, during a
+/// it, which returns `false`. Delete permanently, which only a delete to the Trash takes, runs
+/// the later attempts in `AttemptMode::Permanently` and asks about their failures as a permanent
+/// delete. A cancel ends the operation: one made before an attempt, during a
 /// failing one, or in the dialog. A pause holds the next attempt and the next question.
 pub async fn run_item<F, Fut>(
     controller: &Controller,
@@ -117,15 +140,17 @@ pub async fn run_item<F, Fut>(
     mut attempt: F,
 ) -> Result<bool, OperationError>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(AttemptMode) -> Fut,
     Fut: Future<Output = Result<(), Box<dyn Error>>>,
 {
+    let mut action = action.clone();
+    let mut mode = AttemptMode::Normal;
     loop {
         controller
             .check()
             .await
             .map_err(|s| OperationError::from_state(s, controller))?;
-        let err = match attempt().await {
+        let err = match attempt(mode).await {
             Ok(()) => return Ok(true),
             Err(err) => err,
         };
@@ -139,6 +164,12 @@ where
             .map_err(|s| OperationError::from_state(s, controller))?;
         match answer_item_error(controller, policy, on_error, &failure).await? {
             Answer::Retry => {}
+            // A failure of the permanent delete that follows is its own, and offers no more.
+            Answer::DeletePermanently if action.offers_delete_permanently() => {
+                action = ItemAction::PermanentlyDelete;
+                mode = AttemptMode::Permanently;
+            }
+            Answer::DeletePermanently => {}
             Answer::Skip => {
                 policy.skip(failure);
                 return Ok(false);
@@ -294,6 +325,8 @@ pub fn retry_operations(operation: &Operation, failures: &[ItemFailure]) -> Vec<
                 }]
             }
         }
+        // A delete retries every item it skipped as a delete to the Trash, also one whose permanent
+        // delete failed: only the dialog's Delete permanently ever deletes for good.
         Operation::Delete { .. } => retry_paths(failures, |paths| Operation::Delete { paths }),
         Operation::PermanentlyDelete { .. } => {
             retry_paths(failures, |paths| Operation::PermanentlyDelete {

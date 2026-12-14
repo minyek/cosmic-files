@@ -35,7 +35,9 @@ pub mod reader;
 pub mod item_error;
 mod walk;
 
-use self::item_error::{ErrorPolicy, ErrorResolution, ItemAction, ItemFailure, OnError};
+use self::item_error::{
+    AttemptMode, ErrorPolicy, ErrorResolution, ItemAction, ItemFailure, OnError,
+};
 use self::recursive::{Context, Method, OpFlow};
 pub mod recursive;
 
@@ -242,14 +244,14 @@ fn join_failure(err: JoinError) -> Box<dyn Error> {
     Box::new(operation_error_from_join(err))
 }
 
-/// Runs `attempt` on each of `items` with the Retry, Skip and Cancel handling of `run_item`;
-/// `describe` gives each item's action and path. Progress is the share of items reached.
+/// Runs `attempt` on each of `items` with the Retry, Skip, Delete permanently and Cancel handling
+/// of `run_item`, passing each attempt its mode; `describe` gives each item's action and path. Progress is the share of items reached.
 async fn run_items<T, Fut>(
     items: Vec<T>,
     controller: &Controller,
     on_error: impl OnError,
     describe: impl Fn(&T) -> (ItemAction, PathBuf),
-    attempt: impl Fn(T) -> Fut,
+    attempt: impl Fn(T, AttemptMode) -> Fut,
 ) -> Result<ItemRun<T>, OperationError>
 where
     T: Clone,
@@ -261,8 +263,8 @@ where
     for (i, item) in items.into_iter().enumerate() {
         controller.set_progress(i as f32 / total as f32);
         let (action, path) = describe(&item);
-        if item_error::run_item(controller, &mut policy, &on_error, &action, &path, || {
-            attempt(item.clone())
+        if item_error::run_item(controller, &mut policy, &on_error, &action, &path, |mode| {
+            attempt(item.clone(), mode)
         })
         .await?
         {
@@ -279,6 +281,7 @@ where
 /// skipped is not in it.
 fn restored_selection(restored: Vec<TrashItem>) -> OperationSelection {
     OperationSelection {
+        deleted: Vec::new(),
         ignored: Vec::new(),
         selected: restored
             .into_iter()
@@ -297,7 +300,7 @@ async fn perform_items<T, E>(
     msg_tx: Arc<TokioMutex<Sender<Message>>>,
     controller: Controller,
     describe: impl Fn(&T) -> (ItemAction, PathBuf) + Send + 'static,
-    attempt: impl Fn(T) -> Result<(), E> + Clone + Send + 'static,
+    attempt: impl Fn(T, AttemptMode) -> Result<(), E> + Clone + Send + 'static,
     select: impl FnOnce(Vec<T>) -> OperationSelection + Send + 'static,
 ) -> Result<OperationSelection, OperationError>
 where
@@ -306,15 +309,21 @@ where
     Box<dyn Error>: From<E>,
 {
     compio::runtime::spawn(async move {
-        let run = run_items(items, &controller, ask_through(msg_tx), describe, |item| {
-            let attempt = attempt.clone();
-            async move {
-                compio::runtime::spawn_blocking(move || attempt(item))
-                    .await
-                    .map_err(join_failure)?
-                    .map_err(Box::<dyn Error>::from)
-            }
-        })
+        let run = run_items(
+            items,
+            &controller,
+            ask_through(msg_tx),
+            describe,
+            |item, mode| {
+                let attempt = attempt.clone();
+                async move {
+                    compio::runtime::spawn_blocking(move || attempt(item, mode))
+                        .await
+                        .map_err(join_failure)?
+                        .map_err(Box::<dyn Error>::from)
+                }
+            },
+        )
         .await?;
         let selection = select(run.done);
         if run.failures.is_empty() {
@@ -673,6 +682,8 @@ pub struct OperationSelection {
     // Sources a move was given that it removed: renamed whole, or moved item by item and then
     // removed. One it kept, or copied onto another device, is not here.
     pub moved: Vec<PathBuf>,
+    // Paths a delete to the Trash deleted for good instead, at the user's Delete permanently.
+    pub deleted: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1022,6 +1033,7 @@ impl Operation {
                         };
 
                         let op_sel = OperationSelection {
+                            deleted: Vec::new(),
                             ignored: paths.clone(),
                             selected: vec![to.clone()],
                             moved: Vec::new(),
@@ -1197,13 +1209,32 @@ impl Operation {
                 copy_or_move(paths, to, Method::Copy, msg_tx, controller).await
             }
             Self::Delete { paths } => {
+                let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let removed = Arc::clone(&deleted);
                 perform_items(
                     paths,
                     msg_tx.clone(),
                     controller.clone(),
                     |path| (ItemAction::Delete, path.clone()),
-                    Trash::trash::<PathBuf>,
-                    |_| OperationSelection::default(),
+                    move |path: PathBuf, mode| match mode {
+                        AttemptMode::Normal => Trash::trash(path),
+                        AttemptMode::Permanently => {
+                            remove_path(path.clone()).map_err(|err| err.to_string())?;
+                            removed
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(path);
+                            Ok(())
+                        }
+                    },
+                    move |_| OperationSelection {
+                        deleted: std::mem::take(
+                            &mut *deleted
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        ),
+                        ..OperationSelection::default()
+                    },
                 )
                 .await
             }
@@ -1218,7 +1249,7 @@ impl Operation {
                             item.original_path.clone(),
                         )
                     },
-                    Trash::purge,
+                    |item, _| Trash::purge(item),
                     |_| OperationSelection::default(),
                 )
                 .await
@@ -1346,6 +1377,7 @@ impl Operation {
                         .await
                         .map_err(|e| OperationError::from_err(e, &controller))?;
                     Result::<_, OperationError>::Ok(OperationSelection {
+                        deleted: Vec::new(),
                         ignored: Vec::new(),
                         selected: vec![path],
                         moved: Vec::new(),
@@ -1366,6 +1398,7 @@ impl Operation {
                         .await
                         .map_err(|e| OperationError::from_err(e, &controller))?;
                     Result::<_, OperationError>::Ok(OperationSelection {
+                        deleted: Vec::new(),
                         ignored: Vec::new(),
                         selected: vec![path],
                         moved: Vec::new(),
@@ -1380,7 +1413,7 @@ impl Operation {
                     msg_tx.clone(),
                     controller.clone(),
                     |path| (ItemAction::PermanentlyDelete, path.clone()),
-                    remove_path,
+                    |path, _| remove_path(path),
                     |_| OperationSelection::default(),
                 )
                 .await
@@ -1409,6 +1442,7 @@ impl Operation {
                         .await
                         .map_err(|e| OperationError::from_err(e, &controller))?;
                     Result::<_, OperationError>::Ok(OperationSelection {
+                        deleted: Vec::new(),
                         ignored: vec![from],
                         selected: vec![to],
                         moved: Vec::new(),
@@ -1428,7 +1462,7 @@ impl Operation {
                             item.original_path.clone(),
                         )
                     },
-                    Trash::restore,
+                    |item, _| Trash::restore(item),
                     restored_selection,
                 )
                 .await
@@ -1494,6 +1528,7 @@ impl Operation {
                 .map_err(operation_error_from_join)?
                 .map_err(|e| OperationError::from_err(e, &controller))?;
                 Ok(OperationSelection {
+                    deleted: Vec::new(),
                     ignored: Vec::new(),
                     selected: vec![path],
                     moved: Vec::new(),
@@ -3060,7 +3095,7 @@ mod tests {
                 &controller,
                 ask_through(sync::Mutex::new(tx).into()),
                 |n| (ItemAction::Delete, PathBuf::from(format!("/item-{n}"))),
-                |n| async move {
+                |n, _| async move {
                     if n == 2 {
                         Err("not this one".into())
                     } else {
@@ -3120,6 +3155,81 @@ mod tests {
         assert_eq!(fs::read(&restored)?, b"restored");
         assert_eq!(skipped_paths(&err), [missing]);
         assert_eq!(selection.selected, [restored]);
+        Ok(())
+    }
+
+    // Delete permanently after the Trash failed asks again if that fails too, as a permanent delete,
+    // and lists what is skipped then.
+    #[test(compio::test)]
+    async fn a_delete_the_trash_cannot_take_can_be_made_permanent() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let missing = fs.path().join("missing");
+        let mut actions = Vec::new();
+
+        let (result, asked) = perform_asking(
+            Operation::Delete {
+                paths: vec![missing.clone()],
+            },
+            Controller::default(),
+            |failure| {
+                actions.push(failure.action.clone());
+                if actions.len() == 1 {
+                    ErrorResolution::DeletePermanently
+                } else {
+                    ErrorResolution::Skip(false)
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(asked, 2);
+        assert_eq!(
+            skipped_paths(&result.expect_err("the second failure is skipped")),
+            [missing]
+        );
+        assert_eq!(actions, [ItemAction::Delete, ItemAction::PermanentlyDelete]);
+        Ok(())
+    }
+
+    // Where the Trash takes nothing, Delete permanently deletes the item for good after one
+    // question, and the selection says so; a delete that removed it without asking would be asked
+    // nothing.
+    #[cfg(not(feature = "gvfs"))]
+    #[test(compio::test)]
+    async fn delete_permanently_deletes_what_the_trash_cannot_take() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let file = fs.path().join("file.txt");
+        fs::write(&file, b"file")?;
+        let mut answers = vec![ErrorResolution::DeletePermanently].into_iter();
+        let controller = Controller::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let operation = Operation::Delete {
+            paths: vec![file.clone()],
+        };
+        let run = async {
+            operation
+                .perform(&sync::Mutex::new(tx).into(), controller)
+                .await
+        };
+        let asked = async {
+            let mut asked = 0;
+            while let Some(msg) = rx.next().await {
+                if let Message::DialogPush(DialogPage::ItemError { tx, .. }, _) = msg {
+                    asked += 1;
+                    tx.send(answers.next().unwrap_or(ErrorResolution::Skip(false)))
+                        .await
+                        .expect("the operation waits for the answer");
+                }
+            }
+            asked
+        };
+
+        let (result, asked) = future::join(run, asked).await;
+
+        assert_eq!(asked, 1);
+        let selection = result.expect("the permanent delete succeeds");
+        assert!(!file.exists());
+        assert_eq!(selection.deleted, [file]);
         Ok(())
     }
 

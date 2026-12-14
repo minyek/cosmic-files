@@ -8,7 +8,8 @@ use cosmic::iced::futures::future;
 use test_log::test;
 
 use super::{
-    ErrorPolicy, ErrorResolution, ItemAction, ItemFailure, OnError, retry_operations, run_item,
+    AttemptMode, ErrorPolicy, ErrorResolution, ItemAction, ItemFailure, OnError, retry_operations,
+    run_item,
 };
 use crate::operation::{Controller, Operation};
 use crate::trash::{TrashItem, TrashItemSize};
@@ -59,7 +60,7 @@ async fn a_skipped_item_is_recorded_with_its_action() {
         &on_error,
         &ItemAction::PermanentlyDelete,
         &item(),
-        always_failing,
+        |_| always_failing(),
     )
     .await
     .expect("a skipped item does not end the operation");
@@ -87,7 +88,7 @@ async fn skip_with_apply_to_all_asks_once() {
             &on_error,
             &ItemAction::Delete,
             Path::new(name),
-            always_failing,
+            |_| always_failing(),
         )
         .await
         .expect("a skipped item does not end the operation");
@@ -112,7 +113,7 @@ async fn retry_runs_the_item_again_until_it_succeeds() {
         &on_error,
         &ItemAction::Delete,
         &item(),
-        || {
+        |_| {
             attempts.set(attempts.get() + 1);
             let attempt = attempts.get();
             async move {
@@ -145,7 +146,7 @@ async fn a_cancel_answer_ends_the_operation_cancelled() {
         &on_error,
         &ItemAction::Delete,
         &item(),
-        always_failing,
+        |_| always_failing(),
     )
     .await;
 
@@ -157,7 +158,11 @@ async fn a_cancel_answer_ends_the_operation_cancelled() {
 // A cancel made while the dialog was open wins over the answer, whichever it is.
 #[test(compio::test)]
 async fn a_cancel_made_while_asked_beats_the_answer() {
-    for answer in [ErrorResolution::Skip(false), ErrorResolution::Retry] {
+    for answer in [
+        ErrorResolution::Skip(false),
+        ErrorResolution::Retry,
+        ErrorResolution::DeletePermanently,
+    ] {
         let controller = Controller::default();
         let mut policy = ErrorPolicy::default();
         let cancelling = controller.clone();
@@ -173,7 +178,7 @@ async fn a_cancel_made_while_asked_beats_the_answer() {
             &on_error,
             &ItemAction::Delete,
             &item(),
-            || {
+            |_| {
                 attempts.set(attempts.get() + 1);
                 always_failing()
             },
@@ -201,7 +206,7 @@ async fn a_cancel_made_during_a_failing_attempt_asks_nothing() {
         &on_error,
         &ItemAction::Delete,
         &item(),
-        || {
+        |_| {
             cancelling.cancel();
             always_failing()
         },
@@ -232,7 +237,7 @@ async fn a_pause_made_while_asked_holds_the_answer_until_resume() {
             &on_error,
             &ItemAction::Delete,
             &item(),
-            always_failing,
+            |_| always_failing(),
         )
         .await;
         (done, resumed.get())
@@ -266,7 +271,7 @@ async fn a_cancel_made_before_an_attempt_runs_nothing() {
         &on_error,
         &ItemAction::PermanentlyDelete,
         &item(),
-        || {
+        |_| {
             attempts.set(attempts.get() + 1);
             future::ready(Ok::<(), Box<dyn Error>>(()))
         },
@@ -294,7 +299,7 @@ async fn a_pause_holds_the_next_attempt_until_resume() {
         &on_error,
         &ItemAction::Delete,
         &path,
-        || {
+        |_| {
             attempts.set(attempts.get() + 1);
             future::ready(Ok::<(), Box<dyn Error>>(()))
         },
@@ -392,5 +397,120 @@ fn retry_of_trash_operations_runs_only_the_skipped_item() {
             &restore_skipped
         ),
         [Operation::Restore { items: vec![newer] }]
+    );
+}
+
+// Delete permanently runs the item again for good.
+#[test(compio::test)]
+async fn delete_permanently_runs_the_item_again_for_good() {
+    let controller = Controller::default();
+    let mut policy = ErrorPolicy::default();
+    let (on_error, asked) = scripted(vec![ErrorResolution::DeletePermanently]);
+    let modes = RefCell::new(Vec::new());
+
+    let done = run_item(
+        &controller,
+        &mut policy,
+        &on_error,
+        &ItemAction::Delete,
+        &item(),
+        |mode| {
+            modes.borrow_mut().push(mode);
+            async move {
+                if mode == AttemptMode::Normal {
+                    Err("the trash cannot take it".into())
+                } else {
+                    Ok(())
+                }
+            }
+        },
+    )
+    .await
+    .expect("the permanent delete does not end the operation");
+
+    assert!(done);
+    assert_eq!(asked.get(), 1);
+    assert_eq!(
+        *modes.borrow(),
+        [AttemptMode::Normal, AttemptMode::Permanently]
+    );
+    assert!(policy.into_skipped().is_empty());
+}
+
+// A failure of the permanent delete that Delete permanently started is asked about and skipped
+// as a permanent delete, not as the delete to the Trash it began as.
+#[test(compio::test)]
+async fn a_failed_permanent_delete_is_skipped_as_a_permanent_delete() {
+    let controller = Controller::default();
+    let mut policy = ErrorPolicy::default();
+    let (on_error, asked) = scripted(vec![
+        ErrorResolution::DeletePermanently,
+        ErrorResolution::Skip(false),
+    ]);
+
+    let done = run_item(
+        &controller,
+        &mut policy,
+        &on_error,
+        &ItemAction::Delete,
+        &item(),
+        |_| always_failing(),
+    )
+    .await
+    .expect("a skipped item does not end the operation");
+
+    assert!(!done);
+    assert_eq!(asked.get(), 2);
+    let failures = policy.into_skipped();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].action, ItemAction::PermanentlyDelete);
+}
+
+// Only a delete to the Trash can turn into a permanent delete; elsewhere the answer is a retry.
+#[test(compio::test)]
+async fn delete_permanently_is_a_retry_for_any_other_action() {
+    let controller = Controller::default();
+    let mut policy = ErrorPolicy::default();
+    let (on_error, _) = scripted(vec![ErrorResolution::DeletePermanently]);
+    let modes = RefCell::new(Vec::new());
+
+    let done = run_item(
+        &controller,
+        &mut policy,
+        &on_error,
+        &ItemAction::Restore(trash_item("/trash/files/a", "/home/a")),
+        &item(),
+        |mode| {
+            modes.borrow_mut().push(mode);
+            let first = modes.borrow().len() == 1;
+            async move { if first { Err("not yet".into()) } else { Ok(()) } }
+        },
+    )
+    .await
+    .expect("the retry succeeds");
+
+    assert!(done);
+    assert_eq!(*modes.borrow(), [AttemptMode::Normal, AttemptMode::Normal]);
+}
+
+// Retry skipped never deletes for good on its own: a delete retries every skipped item as a
+// delete to the Trash, also one whose permanent delete failed.
+#[test]
+fn retry_of_a_delete_never_deletes_permanently() {
+    let skipped = [
+        failure(ItemAction::Delete, "/a"),
+        failure(ItemAction::PermanentlyDelete, "/b"),
+    ];
+
+    assert_eq!(
+        retry_operations(
+            &Operation::Delete {
+                paths: vec!["/a".into(), "/b".into()]
+            },
+            &skipped
+        ),
+        [Operation::Delete {
+            paths: vec!["/a".into(), "/b".into()]
+        }]
     );
 }
