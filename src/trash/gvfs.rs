@@ -22,6 +22,33 @@ pub struct TrashItem {
     pub time_deleted: Option<SystemTime>,
 }
 
+impl TrashItem {
+    /// Where the trashed copy is stored. An entry of the Trash listing has no path of its own, so
+    /// gvfs is asked for the file it stands for, which can block.
+    pub fn trashed_path(&self) -> Option<PathBuf> {
+        if let Some(path) = self.file.path() {
+            return Some(path);
+        }
+        match self.file.query_info(
+            gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI,
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        ) {
+            Ok(info) => info
+                .attribute_as_string(gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI)
+                .and_then(|target_uri| gio::File::for_uri(&target_uri).path()),
+            Err(err) => {
+                log::error!(
+                    "failed to query info for trash item {}: {}",
+                    self.name.to_string_lossy(),
+                    err
+                );
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 impl TrashItem {
     /// An entry for the trashed copy at `trashed`, deleted from `original_path`.
@@ -96,25 +123,7 @@ pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconS
     let name = entry.name.to_string_lossy().to_string();
     let display_name = Item::display_name(&name);
 
-    let mut location_opt = entry.file.path().map(Location::Path);
-    if location_opt.is_none() {
-        match entry.file.query_info(
-            gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI,
-            gio::FileQueryInfoFlags::NONE,
-            gio::Cancellable::NONE,
-        ) {
-            Ok(info) => {
-                if let Some(target_uri) =
-                    info.attribute_as_string(gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI)
-                {
-                    location_opt = gio::File::for_uri(&target_uri).path().map(Location::Path);
-                }
-            }
-            Err(err) => {
-                log::error!("failed to query info for trash item {}: {}", name, err);
-            }
-        };
-    }
+    let location_opt = entry.trashed_path().map(Location::Path);
 
     let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = match size {
         TrashItemSize::Entries(_) => (
@@ -327,8 +336,8 @@ impl TrashExt for Trash {
         item.file.delete(gio::Cancellable::NONE).map_err(err_str)
     }
 
-    fn restore(item: TrashItem) -> Result<(), String> {
-        let dest = gio::File::for_path(&item.original_path);
+    fn restore_to(item: TrashItem, dest: &Path) -> Result<(), String> {
+        let dest = gio::File::for_path(dest);
         item.file
             .move_(
                 &dest,
@@ -391,7 +400,7 @@ mod tests {
 
     use super::{TrashItem, item_from_trash_entry};
     use crate::config::IconSizes;
-    use crate::trash::TrashItemSize;
+    use crate::trash::{Trash, TrashExt, TrashItemSize};
 
     #[test]
     fn trashed_symlink_folder_badges_use_the_stored_path() -> io::Result<()> {
@@ -415,6 +424,33 @@ mod tests {
                 "incorrect badge for stored {stored_name}"
             );
             assert_eq!(item.path_opt(), Some(&stored.join(stored_name)));
+        }
+        Ok(())
+    }
+
+    // The restore refuses a name that anything holds, a link that dangles too, so that it never
+    // replaces what the user was not asked about.
+    #[test]
+    fn a_restore_refuses_a_taken_name() -> io::Result<()> {
+        for holder in ["file", "folder", "link", "dangling link"] {
+            let directory = TempDir::new()?;
+            let stored = directory.path().join("stored");
+            std::fs::write(&stored, "trashed")?;
+            let original = directory.path().join("original");
+            match holder {
+                "file" => std::fs::write(&original, "holder")?,
+                "folder" => std::fs::create_dir(&original)?,
+                "link" => symlink(&stored, &original)?,
+                _ => symlink(directory.path().join("missing"), &original)?,
+            }
+            let item =
+                TrashItem::for_test(stored.clone(), original.clone(), TrashItemSize::Bytes(7));
+
+            assert!(
+                Trash::restore_to(item, &original).is_err(),
+                "a {holder} was replaced"
+            );
+            assert_eq!(std::fs::read_to_string(&stored)?, "trashed", "{holder}");
         }
         Ok(())
     }

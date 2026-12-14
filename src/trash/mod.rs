@@ -90,7 +90,14 @@ pub trait TrashExt {
 
     fn purge(_item: TrashItem) -> Result<(), String>;
 
-    fn restore(_item: TrashItem) -> Result<(), String>;
+    /// Moves the trashed `item` to `dest`, failing when `dest` is taken.
+    fn restore_to(_item: TrashItem, _dest: &Path) -> Result<(), String>;
+
+    /// Moves the trashed `item` back to its original path, failing when that is taken.
+    fn restore(item: TrashItem) -> Result<(), String> {
+        let dest = item.original_path.clone();
+        Self::restore_to(item, &dest)
+    }
 
     fn trash<P: AsRef<Path>>(_path: P) -> Result<(), String>;
 
@@ -169,7 +176,7 @@ mod tests {
             unimplemented!()
         }
 
-        fn restore(_item: TrashItem) -> Result<(), String> {
+        fn restore_to(_item: TrashItem, _dest: &Path) -> Result<(), String> {
             unimplemented!()
         }
 

@@ -16,6 +16,13 @@ pub struct TrashItem {
     pub time_deleted: Option<SystemTime>,
 }
 
+impl TrashItem {
+    /// Where the trashed copy is stored, which this platform does not know.
+    pub fn trashed_path(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
 #[cfg(test)]
 impl TrashItem {
     /// An entry for the trashed copy at `trashed`, deleted from `original_path`.
@@ -54,7 +61,7 @@ impl TrashExt for Trash {
         Err("trash purge not supported on this platform".into())
     }
 
-    fn restore(_item: TrashItem) -> Result<(), String> {
+    fn restore_to(_item: TrashItem, _dest: &Path) -> Result<(), String> {
         Err("trash restore not supported on this platform".into())
     }
 

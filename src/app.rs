@@ -974,6 +974,8 @@ pub enum DialogPage {
         from: Box<Item>,
         to: Box<Item>,
         multiple: bool,
+        /// Whether Keep both is offered with several conflicts.
+        keep_both: bool,
         apply_to_all: bool,
         conflict_count: usize,
         tx: mpsc::Sender<ReplaceResult>,
@@ -7223,6 +7225,7 @@ impl Application for App {
                 from,
                 to,
                 multiple,
+                keep_both,
                 apply_to_all,
                 conflict_count,
                 tx,
@@ -7247,6 +7250,14 @@ impl Application for App {
                             .id(REPLACE_BUTTON_ID.clone()),
                     );
                 if *multiple {
+                    let dialog = if *keep_both {
+                        dialog.control(
+                            widget::button::standard(fl!("keep-both"))
+                                .on_press(Message::ReplaceResult(ReplaceResult::KeepBoth)),
+                        )
+                    } else {
+                        dialog
+                    };
                     dialog
                         .control(
                             widget::checkbox(*apply_to_all)
@@ -7256,6 +7267,7 @@ impl Application for App {
                                         from: from.clone(),
                                         to: to.clone(),
                                         multiple: *multiple,
+                                        keep_both: *keep_both,
                                         apply_to_all,
                                         conflict_count: *conflict_count,
                                         tx: tx.clone(),
@@ -9237,6 +9249,7 @@ mod tests {
                             from: item(),
                             to: item(),
                             multiple: false,
+                            keep_both: false,
                             apply_to_all: false,
                             conflict_count: 1,
                             tx,
