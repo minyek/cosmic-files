@@ -95,6 +95,7 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 - A notification task that fails to run is logged instead of crashing the app. ([#60](https://github.com/minyek/cosmic-files/issues/60))
 - An unused tab helper is removed. ([#61](https://github.com/minyek/cosmic-files/issues/61))
 - Copying or moving onto a name that is already a symbolic link asks whether to replace it, as it does for a file; a duplicate skips a name that a broken symbolic link holds; and a failed copy no longer deletes a symbolic link or other item it did not create. ([#64](https://github.com/minyek/cosmic-files/issues/64))
+- Cancelling the Replace dialog during a copy or move ends it as cancelled instead of completed. ([#65](https://github.com/minyek/cosmic-files/issues/65))
 
 ### New features and improvements
 
