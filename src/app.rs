@@ -246,6 +246,45 @@ fn without_permanent_deletes(operation: Operation, deleted: &[PathBuf]) -> Opera
     }
 }
 
+/// A delete that ended with skipped items, as the part of it that went to the Trash: what Undo
+/// restores and the toast counts. None when nothing went there.
+fn trashed_by_skipped_delete(
+    operation: &Operation,
+    failures: &[ItemFailure],
+    deleted: &[PathBuf],
+) -> Option<Operation> {
+    let Operation::Delete { paths } = operation else {
+        return None;
+    };
+    let trashed: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| {
+            !deleted.contains(path) && !failures.iter().any(|failure| &failure.path == *path)
+        })
+        .cloned()
+        .collect();
+    (!trashed.is_empty()).then_some(Operation::Delete { paths: trashed })
+}
+
+/// The newest trashed item of each path: the one a delete of that path has just trashed, not an
+/// older one from the same place.
+fn newest_trashed<'a>(
+    items: impl IntoIterator<Item = &'a TrashItem>,
+    paths: &[PathBuf],
+) -> Vec<TrashItem> {
+    let mut newest: HashMap<&Path, &TrashItem> = HashMap::new();
+    for item in items {
+        let kept = newest.entry(item.original_path.as_path()).or_insert(item);
+        if item.time_deleted >= kept.time_deleted {
+            *kept = item;
+        }
+    }
+    paths
+        .iter()
+        .filter_map(|path| newest.remove(path.as_path()).cloned())
+        .collect()
+}
+
 /// The dialog title for an item that an operation of the kind `action` could not process.
 fn item_error_title(action: &ItemAction, filename: &str) -> String {
     match action {
@@ -1091,6 +1130,8 @@ pub struct App {
     progress_operations: BTreeSet<u64>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, Controller, OperationError)>,
+    /// What skipped deletes trashed, offered for Undo once no dialog is left to hide its toast.
+    undo_after_dialogs: Vec<Operation>,
     scrollable_id: widget::Id,
     search_id: widget::Id,
     size: Option<Size>,
@@ -1811,6 +1852,54 @@ impl App {
         })
     }
 
+    /// The toast for a finished operation, with an Undo for a delete to the Trash.
+    fn operation_toast(&mut self, op: &Operation) -> Option<Task<Message>> {
+        let description = op.toast()?;
+        let toast = widget::toaster::Toast::new(description);
+        let toast = if let Operation::Delete { paths } = op {
+            let paths: Arc<[PathBuf]> = Arc::from(paths.as_slice());
+            toast.action(fl!("undo"), move |tid| {
+                Message::UndoTrash(tid, paths.clone())
+            })
+        } else {
+            toast
+        };
+        Some(self.toasts.push(toast).map(cosmic::Action::App))
+    }
+
+    /// The Undo toasts for what the skipped deletes that a closed failed-operations dialog listed
+    /// did trash, held until no dialog is left: a toast pushed while a dialog is open is hidden
+    /// under it and expires there.
+    fn skipped_delete_toasts(&mut self, page: &DialogPage) -> Vec<Task<Message>> {
+        if let DialogPage::FailedOperations(ids) = page {
+            for id in ids {
+                if let Some((op, _, err)) = self.failed_operations.get(id)
+                    && let OperationErrorType::Skipped {
+                        failures,
+                        selection,
+                    } = &err.kind
+                    && let Some(trashed) =
+                        trashed_by_skipped_delete(op, failures, &selection.deleted)
+                {
+                    self.undo_after_dialogs.push(trashed);
+                }
+            }
+        }
+        self.held_undo_toasts()
+    }
+
+    /// The held Undo toasts, once no dialog is left to hide them. Every place that closes the front
+    /// dialog calls this, so a new one must too.
+    fn held_undo_toasts(&mut self) -> Vec<Task<Message>> {
+        if self.dialog_pages.front().is_some() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.undo_after_dialogs)
+            .iter()
+            .filter_map(|op| self.operation_toast(op))
+            .collect()
+    }
+
     fn handle_completed_operations(
         &mut self,
         completed: Vec<(u64, OperationSelection)>,
@@ -1823,27 +1912,7 @@ impl App {
             if let Some((op, _)) = self.pending_operations.remove(&id) {
                 let op = without_permanent_deletes(op, &op_sel_pending.deleted);
                 // Show toast for some operations
-                if let Some(description) = op.toast() {
-                    if let Operation::Delete { ref paths } = op {
-                        let paths: Arc<[PathBuf]> = Arc::from(paths.as_slice());
-                        commands.push(
-                            self.toasts
-                                .push(
-                                    widget::toaster::Toast::new(description)
-                                        .action(fl!("undo"), move |tid| {
-                                            Message::UndoTrash(tid, paths.clone())
-                                        }),
-                                )
-                                .map(cosmic::Action::App),
-                        );
-                    } else {
-                        commands.push(
-                            self.toasts
-                                .push(widget::toaster::Toast::new(description))
-                                .map(cosmic::Action::App),
-                        );
-                    }
-                }
+                commands.extend(self.operation_toast(&op));
 
                 // If a favorite for a path has been renamed or moved, update it.
                 if let Operation::Rename { ref from, ref to } = op {
@@ -3138,6 +3207,7 @@ impl Application for App {
             progress_operations: BTreeSet::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
+            undo_after_dialogs: Vec::new(),
             scrollable_id: widget::Id::new("File Scrollable"),
             search_id: widget::Id::new("File Search"),
             size: None,
@@ -3340,8 +3410,9 @@ impl Application for App {
         let entity = self.tab_model.active();
 
         // Close dialog if open
-        if let Some((_page, task)) = self.dialog_pages.pop_front() {
-            return task;
+        if let Some((page, task)) = self.dialog_pages.pop_front() {
+            let toasts = self.skipped_delete_toasts(&page);
+            return Task::batch(std::iter::once(task).chain(toasts));
         }
 
         // Close gallery mode if open
@@ -3702,13 +3773,15 @@ impl Application for App {
                 }
             }
             Message::DialogCancel => {
-                if let Some((_page, task)) = self.dialog_pages.pop_front() {
-                    return task;
+                if let Some((page, task)) = self.dialog_pages.pop_front() {
+                    let toasts = self.skipped_delete_toasts(&page);
+                    return Task::batch(std::iter::once(task).chain(toasts));
                 }
             }
             Message::DialogComplete => {
                 if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
                     let mut tasks = vec![task];
+                    tasks.extend(self.skipped_delete_toasts(&dialog_page));
                     match dialog_page {
                         DialogPage::Compress {
                             paths,
@@ -4392,7 +4465,7 @@ impl Application for App {
                             app.id
                         );
                     }
-                    return task;
+                    return Task::batch(std::iter::once(task).chain(self.held_undo_toasts()));
                 }
                 Some((dialog_page, task)) => {
                     log::warn!("tried to open with browse from the wrong dialog");
@@ -4845,10 +4918,12 @@ impl Application for App {
                 if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
                     match dialog_page {
                         DialogPage::Replace { tx, .. } => {
-                            return Task::future(async move {
+                            let mut tasks = vec![Task::future(async move {
                                 let _ = tx.send(replace_result).await;
                                 cosmic::action::none()
-                            });
+                            })];
+                            tasks.extend(self.held_undo_toasts());
+                            return Task::batch(tasks);
                         }
                         other => {
                             log::warn!("tried to send replace result to the wrong dialog");
@@ -4861,13 +4936,15 @@ impl Application for App {
                 if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
                     match dialog_page {
                         DialogPage::ItemError { tx, .. } => {
-                            return Task::batch([
+                            let mut tasks = vec![
                                 task,
                                 Task::future(async move {
                                     let _ = tx.send(resolution).await;
                                     cosmic::action::none()
                                 }),
-                            ]);
+                            ];
+                            tasks.extend(self.held_undo_toasts());
+                            return Task::batch(tasks);
                         }
                         other => {
                             log::warn!("tried to send item error result to the wrong dialog");
@@ -5469,7 +5546,7 @@ impl Application for App {
             Message::UndoTrash(id, recently_trashed) => {
                 self.toasts.remove(id);
 
-                let mut paths = Vec::with_capacity(recently_trashed.len());
+                let mut paths = Vec::new();
                 let icon_sizes = self.config.tab.icon_sizes;
 
                 return cosmic::task::future(async move {
@@ -5477,14 +5554,14 @@ impl Application for App {
                         .await
                     {
                         Ok((_parent_item_opt, items)) => {
-                            for path in &*recently_trashed {
-                                for item in &items {
-                                    if let ItemMetadata::Trash { ref entry, .. } = item.metadata
-                                        && &entry.original_path == path {
-                                            paths.push(entry.clone());
-                                        }
-                                }
-                            }
+                            let entries: Vec<&TrashItem> = items
+                                .iter()
+                                .filter_map(|item| match &item.metadata {
+                                    ItemMetadata::Trash { entry, .. } => Some(entry),
+                                    _ => None,
+                                })
+                                .collect();
+                            paths = newest_trashed(entries, &recently_trashed);
                         }
                         Err(err) => {
                             log::warn!("failed to rescan: {err}");
@@ -8513,6 +8590,294 @@ mod tests {
             cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) => message,
             _ => panic!("the task must return an application message"),
         }
+    }
+
+    fn trashed_from(original: &str, deleted_secs: u64) -> crate::trash::TrashItem {
+        let mut item = crate::trash::TrashItem::for_test(
+            PathBuf::from(format!("/trash/{deleted_secs}")),
+            PathBuf::from(original),
+            crate::trash::TrashItemSize::Bytes(0),
+        );
+        item.time_deleted =
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(deleted_secs));
+        item
+    }
+
+    fn delete_of(paths: &[&str]) -> Operation {
+        Operation::Delete {
+            paths: paths.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    // A delete that skipped items still offers Undo for what it did trash: not the skipped items
+    // and not the ones the user deleted for good.
+    #[test]
+    fn a_skipped_delete_undoes_only_what_it_trashed() {
+        let failures = [ItemFailure::new(
+            Path::new("/d/b"),
+            Path::new("/d/b"),
+            "busy".to_string(),
+        )];
+        assert_eq!(
+            super::trashed_by_skipped_delete(
+                &delete_of(&["/d/a", "/d/b", "/d/c"]),
+                &failures,
+                &[PathBuf::from("/d/c")],
+            ),
+            Some(delete_of(&["/d/a"]))
+        );
+        assert_eq!(
+            super::trashed_by_skipped_delete(&delete_of(&["/d/b"]), &failures, &[]),
+            None
+        );
+        assert_eq!(
+            super::trashed_by_skipped_delete(
+                &Operation::PermanentlyDelete {
+                    paths: vec![PathBuf::from("/d/a")].into()
+                },
+                &failures,
+                &[]
+            ),
+            None
+        );
+    }
+
+    // Undo restores the item this delete trashed, the newest of its path, and not an older one
+    // trashed from the same place.
+    #[test]
+    fn undo_restores_the_newest_trashed_item_of_a_path() {
+        let old = trashed_from("/d/a", 10);
+        let new = trashed_from("/d/a", 20);
+        let oldest = trashed_from("/d/a", 5);
+        let other = trashed_from("/d/b", 30);
+        let items = [old, new.clone(), oldest, other];
+
+        assert_eq!(
+            super::newest_trashed(&items, &[PathBuf::from("/d/a")]),
+            [new]
+        );
+        assert!(super::newest_trashed(&items, &[PathBuf::from("/d/none")]).is_empty());
+    }
+
+    // A delete that skipped items offers Undo for what it trashed once the dialog that lists the
+    // skips has closed, however it closes: no toast shows while a dialog is open.
+    #[tokio::test]
+    async fn a_skipped_delete_offers_undo_once_its_dialog_closes() -> std::io::Result<()> {
+        use cosmic::Application;
+        let closers: [fn(&mut super::App); 3] = [
+            |app| {
+                let _ = app.update(super::Message::DialogCancel);
+            },
+            |app| {
+                let _ = app.update(super::Message::DialogComplete);
+            },
+            |app| {
+                let _ = app.on_escape();
+            },
+        ];
+        for (closer, close) in closers.into_iter().enumerate() {
+            let dir = tempfile::TempDir::new()?;
+            let mut app = test_app(&dir);
+            let id = 7;
+            app.pending_operations
+                .insert(id, (delete_of(&["/d/a", "/d/b"]), Controller::default()));
+            let _ = app.update(super::Message::PendingError(
+                id,
+                OperationError {
+                    kind: OperationErrorType::Skipped {
+                        failures: vec![ItemFailure::new(
+                            Path::new("/d/b"),
+                            Path::new("/d/b"),
+                            "busy".to_string(),
+                        )],
+                        selection: OperationSelection::default(),
+                    },
+                },
+            ));
+            assert_eq!(undo_toasts(&app), 0, "an Undo toast under the dialog");
+
+            close(&mut app);
+            assert_eq!(
+                undo_toasts(&app),
+                1,
+                "not one Undo toast after closer {closer} closed the dialog"
+            );
+        }
+        Ok(())
+    }
+
+    /// How many toasts offer Undo: the toast list shows its toasts only through `Debug`.
+    fn undo_toasts(app: &super::App) -> usize {
+        format!("{:?}", app.toasts)
+            .matches(&format!("{:?}", fl!("undo")))
+            .count()
+    }
+
+    /// Ends the delete `id` of `kept` and `skipped` with `skipped` skipped, which opens its
+    /// failed-operations dialog.
+    fn skip_in_delete(app: &mut super::App, id: u64, kept: &str, skipped: &str) {
+        use cosmic::Application;
+        app.pending_operations
+            .insert(id, (delete_of(&[kept, skipped]), Controller::default()));
+        let _ = app.update(super::Message::PendingError(
+            id,
+            OperationError {
+                kind: OperationErrorType::Skipped {
+                    failures: vec![ItemFailure::new(
+                        Path::new(skipped),
+                        Path::new(skipped),
+                        "busy".to_string(),
+                    )],
+                    selection: OperationSelection::default(),
+                },
+            },
+        ));
+    }
+
+    // The Undo of a skipped delete waits while another dialog is queued behind the one that lists
+    // the skips, since a toast shown under a dialog expires there, and is offered once, when the
+    // last dialog closes, whichever answer closes it.
+    #[tokio::test]
+    async fn a_skipped_delete_offers_undo_once_no_dialog_is_left() -> std::io::Result<()> {
+        use cosmic::Application;
+        type Step = fn(&mut super::App, &Path);
+        let cases: [(&str, Step, Step, usize); 7] = [
+            (
+                "a second skipped delete",
+                |app, _| skip_in_delete(app, 8, "/e/a", "/e/b"),
+                |app, _| {
+                    let _ = app.update(super::Message::DialogCancel);
+                },
+                2,
+            ),
+            (
+                "the empty trash dialog, escaped",
+                |app, _| {
+                    let _ = app.update(super::Message::DialogPush(
+                        super::DialogPage::EmptyTrash,
+                        None,
+                    ));
+                },
+                |app, _| {
+                    let _ = app.on_escape();
+                },
+                1,
+            ),
+            (
+                "the empty trash dialog, cancelled",
+                |app, _| {
+                    let _ = app.update(super::Message::DialogPush(
+                        super::DialogPage::EmptyTrash,
+                        None,
+                    ));
+                },
+                |app, _| {
+                    let _ = app.update(super::Message::DialogCancel);
+                },
+                1,
+            ),
+            (
+                "the empty trash dialog, confirmed",
+                |app, _| {
+                    let _ = app.update(super::Message::DialogPush(
+                        super::DialogPage::EmptyTrash,
+                        None,
+                    ));
+                },
+                |app, _| {
+                    let _ = app.update(super::Message::DialogComplete);
+                },
+                1,
+            ),
+            (
+                "an open-with dialog left for the app store",
+                |app, file| {
+                    let _ = app.update(super::Message::DialogPush(
+                        super::DialogPage::OpenWith {
+                            path: file.to_path_buf(),
+                            mime: mime_guess::mime::TEXT_PLAIN,
+                            selected: 0,
+                            store_opt: Some(std::sync::Arc::new(
+                                crate::mime_app::MimeApp::without_command("store"),
+                            )),
+                            search_app_name: String::new(),
+                        },
+                        None,
+                    ));
+                },
+                |app, _| {
+                    let _ = app.update(super::Message::OpenWithBrowse);
+                },
+                1,
+            ),
+            (
+                "an item error",
+                |app, _| {
+                    let _ = open_item_error_dialog(app);
+                },
+                |app, _| {
+                    let _ = app.update(super::Message::ItemErrorResult(ErrorResolution::Skip(
+                        false,
+                    )));
+                },
+                1,
+            ),
+            (
+                "a replace question",
+                |app, file| {
+                    let item = || {
+                        Box::new(
+                            crate::item::item_from_path(file, crate::config::IconSizes::default())
+                                .unwrap(),
+                        )
+                    };
+                    let (tx, _) = tokio::sync::mpsc::channel(1);
+                    let _ = app.update(super::Message::DialogPush(
+                        super::DialogPage::Replace {
+                            from: item(),
+                            to: item(),
+                            multiple: false,
+                            apply_to_all: false,
+                            conflict_count: 1,
+                            tx,
+                        },
+                        None,
+                    ));
+                },
+                |app, _| {
+                    let _ = app.update(super::Message::ReplaceResult(
+                        crate::operation::ReplaceResult::Cancel,
+                    ));
+                },
+                1,
+            ),
+        ];
+        for (behind, queue, answer, offered) in cases {
+            let dir = tempfile::TempDir::new()?;
+            let file = dir.path().join("a.txt");
+            std::fs::write(&file, b"a")?;
+            let mut app = test_app(&dir);
+            skip_in_delete(&mut app, 7, "/d/a", "/d/b");
+            queue(&mut app, &file);
+
+            let _ = app.update(super::Message::DialogCancel);
+            assert_eq!(undo_toasts(&app), 0, "an Undo toast under {behind}");
+
+            answer(&mut app, &file);
+            assert_eq!(undo_toasts(&app), offered, "after {behind} closed");
+
+            let _ = app.update(super::Message::DialogPush(
+                super::DialogPage::EmptyTrash,
+                None,
+            ));
+            let _ = app.update(super::Message::DialogCancel);
+            assert_eq!(
+                undo_toasts(&app),
+                offered,
+                "an Undo offered again after {behind}"
+            );
+        }
+        Ok(())
     }
 
     fn unreadable_item() -> ItemFailure {

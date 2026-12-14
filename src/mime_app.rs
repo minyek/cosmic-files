@@ -194,6 +194,21 @@ pub struct MimeApp {
 }
 
 impl MimeApp {
+    /// An app with no command, which starts nothing.
+    #[cfg(test)]
+    pub(crate) fn without_command(name: &str) -> Self {
+        Self {
+            id: name.to_owned(),
+            path: None,
+            name: name.to_owned(),
+            exec: None,
+            icon_name: Box::default(),
+            icon: std::sync::OnceLock::new(),
+            is_default: Arc::default(),
+            no_display: Arc::default(),
+        }
+    }
+
     //TODO: move to libcosmic, support multiple files
     pub fn command<O: AsRef<OsStr>>(&self, path_opt: &[O]) -> Option<Vec<process::Command>> {
         exec_to_command(
