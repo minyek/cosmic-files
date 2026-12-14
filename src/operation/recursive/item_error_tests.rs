@@ -723,3 +723,37 @@ async fn cross_device_copy_with_a_replace_skip_reports_no_source_as_moved() -> i
     );
     Ok(())
 }
+
+// A move cancelled while it removes its sources reports as moved each source whose removal
+// finished, and not a folder it had moved only in part, so that only the favorites of what left
+// follow it.
+#[cfg(unix)]
+#[test(compio::test)]
+async fn a_move_cancelled_while_it_removes_reports_only_the_sources_it_removed() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+    write_files(&src, &["a.txt"])?;
+    write_files(&src.join("half"), &["x.txt"])?;
+    // Its file can be linked into the destination but not removed from the source.
+    let _mode = Mode::set(&src.join("half"), 0o555)?;
+    let asked = Asked::default();
+    let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+        ErrorResolution::Cancel
+    });
+
+    // The removals run in the reverse order of the sources, so that of a.txt runs first.
+    let (result, moved, _) = run_moving(
+        ctx,
+        [
+            (src.join("half"), dst.join("half")),
+            (src.join("a.txt"), dst.join("a.txt")),
+        ],
+        MOVE,
+    )
+    .await;
+
+    assert!(result.is_err(), "a cancelled move is not a success");
+    assert_eq!(paths(&asked.borrow()), [src.join("half/x.txt")]);
+    assert_eq!(moved, [src.join("a.txt")]);
+    Ok(())
+}

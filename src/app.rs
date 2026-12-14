@@ -1883,9 +1883,13 @@ impl App {
         let mut failed = Vec::new();
         for (id, err) in errors.into_iter() {
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
-                // What a cancelled move removed has left its place, as after a success.
-                if let (OperationErrorType::Cancelled { selection }, Operation::Move { to, .. }) =
-                    (&err.kind, &op)
+                // What a move removed has left its place, as after a success, also when the move
+                // was cancelled or a cancel came after it had ended.
+                if let (
+                    OperationErrorType::Cancelled { selection }
+                    | OperationErrorType::Skipped { selection, .. },
+                    Operation::Move { to, .. },
+                ) = (&err.kind, &op)
                 {
                     tasks.push(self.follow_moved_favorites(&selection.moved, to));
                 }
@@ -1898,9 +1902,6 @@ impl App {
                         // What the operation did is shown as a success would show it.
                         OperationErrorType::Skipped { selection, .. } => {
                             failed.push(id);
-                            if let Operation::Move { to, .. } = &op {
-                                tasks.push(self.follow_moved_favorites(&selection.moved, to));
-                            }
                             tasks.push(self.rescan_operation_selection(selection.clone()));
                         }
                         OperationErrorType::PasswordRequired => {
@@ -9196,6 +9197,49 @@ mod tests {
             [
                 crate::config::Favorite::Path(PathBuf::from("/dst/moved/inner")),
                 crate::config::Favorite::Path(PathBuf::from("/src/unrun")),
+            ]
+        );
+        assert!(app.dialog_pages.front().is_none());
+        Ok(())
+    }
+
+    // A move that ended listing its skips points the favorites of each source it removed at its
+    // new place also when a cancel from the panel came after it ended, and shows no dialog.
+    #[tokio::test]
+    async fn a_move_cancelled_after_it_skipped_items_follows_the_favorites_that_left()
+    -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.config.favorites = vec![
+            crate::config::Favorite::Path(PathBuf::from("/src/left/inner")),
+            crate::config::Favorite::Path(PathBuf::from("/src/kept")),
+        ];
+        let id = 7;
+        let controller = Controller::default();
+        app.pending_operations.insert(
+            id,
+            (
+                Operation::Move {
+                    paths: ["/src/left", "/src/kept"].map(PathBuf::from).into(),
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: false,
+                },
+                controller.clone(),
+            ),
+        );
+        controller.cancel();
+
+        let _ = app.update(super::Message::PendingError(
+            id,
+            skipped_moving(&[("/src/kept/x.txt", "/dst/kept/x.txt")], &["/src/left"]),
+        ));
+
+        assert_eq!(
+            app.config.favorites,
+            [
+                crate::config::Favorite::Path(PathBuf::from("/dst/left/inner")),
+                crate::config::Favorite::Path(PathBuf::from("/src/kept")),
             ]
         );
         assert!(app.dialog_pages.front().is_none());

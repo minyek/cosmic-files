@@ -204,7 +204,7 @@ pub(crate) async fn handle_item_error(
 }
 
 /// Ends an operation that skipped items as failed, listing them, unless it was cancelled
-/// meanwhile: a cancel is never reported as a failure.
+/// meanwhile: a cancel is never reported as a failure, and keeps what the operation did.
 async fn end_with_skips(
     controller: &Controller,
     failures: Vec<ItemFailure>,
@@ -212,10 +212,15 @@ async fn end_with_skips(
 ) -> Result<OperationSelection, OperationError> {
     // A pause between the check and the failure fails the transition; the next check waits it out.
     loop {
-        controller
-            .check()
-            .await
-            .map_err(|s| OperationError::from_state(s, controller))?;
+        match controller.check().await {
+            Ok(()) => {}
+            Err(ControllerState::Cancelled) => {
+                return Err(OperationError {
+                    kind: OperationErrorType::Cancelled { selection },
+                });
+            }
+            Err(state) => return Err(OperationError::from_state(state, controller)),
+        }
         if controller.fail() {
             break;
         }
@@ -536,12 +541,20 @@ async fn copy_or_move(
             });
         }
 
-        let flow = context
-            .recursive_copy_or_move(from_to_pairs, method)
-            .await?;
-
+        let result = context.recursive_copy_or_move(from_to_pairs, method).await;
         let (mut selection, failures) = context.into_outcome();
         selection.moved.extend(renamed);
+        // A cancel from the progress panel or the item error dialog ends the walk with an error;
+        // like one in the replace dialog it keeps what the move had already done.
+        let flow = match result {
+            Ok(flow) => flow,
+            Err(_) if controller.is_cancelled() => {
+                return Err(OperationError {
+                    kind: OperationErrorType::Cancelled { selection },
+                });
+            }
+            Err(err) => return Err(err),
+        };
         if flow == OpFlow::Cancelled {
             // A cancel in the replace dialog leaves the rest of the items unrun, so neither a
             // success nor a list of the skipped ones alone would show them.
@@ -798,7 +811,7 @@ pub enum OperationErrorType {
         failures: Vec<item_error::ItemFailure>,
         selection: OperationSelection,
     },
-    /// A copy or move cancelled in the replace dialog, with what it did before the cancel.
+    /// An operation cancelled, with what it did before the cancel.
     Cancelled {
         selection: OperationSelection,
     },
@@ -2173,6 +2186,136 @@ mod tests {
         };
         assert_eq!(selection.moved, [src.join("free")]);
         Ok(())
+    }
+
+    // A move cancelled in the item error dialog reports as moved each source it had already
+    // renamed whole, so that the favorites under it follow it.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_move_cancelled_in_the_item_error_dialog_reports_what_it_moved() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+        fs::create_dir_all(src.join("free"))?;
+        fs::create_dir_all(src.join("busy"))?;
+        fs::write(src.join("busy/good.txt"), b"good")?;
+        super::test_faults::mkfifo(&src.join("busy/pipe"))?;
+        fs::create_dir_all(dst.join("busy"))?;
+        let controller = Controller::default();
+        let moving = Operation::Move {
+            paths: vec![src.join("free"), src.join("busy")],
+            to: dst.clone(),
+            cross_device_copy: false,
+        };
+        let answers = Answers {
+            item_error: ErrorResolution::Cancel,
+            ..Answers::skip_failed_items()
+        };
+
+        let err = perform_answering(moving, controller.clone(), answers)
+            .await
+            .expect_err("a cancelled move is not a success");
+
+        assert!(controller.is_cancelled(), "the cancel was not recorded");
+        let OperationErrorType::Cancelled { selection } = &err.kind else {
+            panic!("expected a cancel carrying what the move did, got {err:?}");
+        };
+        assert_eq!(selection.moved, [src.join("free")]);
+        Ok(())
+    }
+
+    // A move cancelled from the progress panel while it runs keeps what it had already moved.
+    #[test(compio::test)]
+    async fn a_move_cancelled_from_the_panel_reports_what_it_renamed() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+        fs::create_dir_all(src.join("free"))?;
+        fs::write(src.join("clash.txt"), b"new")?;
+        fs::create_dir(&dst)?;
+        fs::write(dst.join("clash.txt"), b"old")?;
+        let controller = Controller::default();
+        let cancelling = controller.clone();
+        let moving = Operation::Move {
+            paths: vec![src.join("free"), src.join("clash.txt")],
+            to: dst.clone(),
+            cross_device_copy: false,
+        };
+        let answers = Answers {
+            replace: ReplaceResult::Skip(false),
+            ..Answers::skip_failed_items()
+        };
+
+        // The replace prompt is the first point after the rename where the move waits: the
+        // panel's cancel arrives while it is open, and Skip, which cancels nothing itself, leaves
+        // the move to see that cancel at its next check.
+        let err = perform_answering_after(moving, controller.clone(), answers, move || {
+            cancelling.cancel();
+        })
+        .await
+        .expect_err("a cancelled move is not a success");
+
+        let OperationErrorType::Cancelled { selection } = &err.kind else {
+            panic!("expected a cancel carrying what the move did, got {err:?}");
+        };
+        assert_eq!(selection.moved, [src.join("free")]);
+        Ok(())
+    }
+
+    // A move that fails, rather than being cancelled, reports the failure and not a cancel. A
+    // controller that has failed stands in for a failure the walk meets, such as a sync error.
+    #[test(compio::test)]
+    async fn a_failed_move_is_not_reported_as_cancelled() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+        fs::create_dir_all(src.join("free"))?;
+        fs::write(src.join("clash.txt"), b"new")?;
+        fs::create_dir(&dst)?;
+        fs::write(dst.join("clash.txt"), b"old")?;
+        let controller = Controller::default();
+        controller.set_state(super::ControllerState::Failed);
+        let moving = Operation::Move {
+            paths: vec![src.join("free"), src.join("clash.txt")],
+            to: dst.clone(),
+            cross_device_copy: false,
+        };
+
+        let err = perform_answering(moving, controller.clone(), Answers::skip_failed_items())
+            .await
+            .expect_err("a failed move is not a success");
+
+        assert!(
+            matches!(err.kind, OperationErrorType::Generic(_)),
+            "{err:?}"
+        );
+        assert!(controller.is_failed());
+        Ok(())
+    }
+
+    // A cancel that the end of an operation that skipped items sees ends it as cancelled with
+    // what it did, as a cancel during a move's items does, so that the favorites of what a
+    // cancelled move removed follow it.
+    #[test(compio::test)]
+    async fn a_cancel_seen_at_the_end_keeps_what_the_operation_did() {
+        let controller = Controller::default();
+        controller.cancel();
+        let selection = OperationSelection {
+            moved: vec![PathBuf::from("/src/free")],
+            ..OperationSelection::default()
+        };
+        let failures = vec![ItemFailure::new(
+            Path::new("/src/busy/pipe"),
+            Path::new("/dst/busy/pipe"),
+            "not a file, folder or symbolic link".to_string(),
+        )];
+
+        let err = super::end_with_skips(&controller, failures, selection)
+            .await
+            .expect_err("a cancelled operation is not a success");
+
+        let OperationErrorType::Cancelled { selection } = &err.kind else {
+            panic!("expected a cancel carrying what the operation did, got {err:?}");
+        };
+        assert_eq!(selection.moved, [PathBuf::from("/src/free")]);
+        assert!(controller.is_cancelled());
     }
 
     // A move onto a name that is a dangling symlink asks before replacing it, and Skip leaves
