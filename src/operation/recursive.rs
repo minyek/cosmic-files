@@ -45,6 +45,35 @@ fn is_gvfs_fuse_path(path: &std::path::Path) -> bool {
     dirs::runtime_dir().is_some_and(|dir| path.starts_with(dir.join("gvfs")))
 }
 
+/// Quits a glib main loop when dropped, so that the thread running it returns however the future
+/// it ran ended.
+#[cfg(feature = "gvfs")]
+struct QuitOnDrop(glib::MainLoop);
+
+#[cfg(feature = "gvfs")]
+impl Drop for QuitOnDrop {
+    fn drop(&mut self) {
+        self.0.quit();
+    }
+}
+
+/// Runs `future` on a new glib main loop on this thread, and returns when the future ends, a
+/// panic in it included.
+#[cfg(feature = "gvfs")]
+fn run_on_new_glib_loop(future: impl Future<Output = ()> + 'static) -> Result<(), glib::BoolError> {
+    let glib_context = glib::MainContext::new();
+    let glib_loop = glib::MainLoop::new(Some(&glib_context), false);
+    glib_context.with_thread_default(move || {
+        let quit_loop = QuitOnDrop(glib_loop.clone());
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            // Quits the loop however this future ends, a panic included.
+            let _quit_loop = quit_loop;
+            future.await;
+        });
+        glib_loop.run();
+    })
+}
+
 #[derive(Clone, Copy)]
 pub enum Method {
     Copy,
@@ -905,36 +934,28 @@ impl Op {
         let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
 
         let task = compio::runtime::spawn_blocking(move || {
-            let glib_context = glib::MainContext::new();
-            let glib_loop = glib::MainLoop::new(Some(&glib_context), false);
-            glib_context.with_thread_default(move || {
-                let glib_loop2 = glib_loop.clone();
-                glib::MainContext::ref_thread_default().spawn_local(async move {
-                    // Create a future for copying the file with `gio::File`. This also creates a progress stream.
-                    let (gio_copy_fut, mut progress_stream) = from.copy_future(
-                        &to,
-                        gio::FileCopyFlags::OVERWRITE | gio::FileCopyFlags::ALL_METADATA,
-                        glib::Priority::LOW,
-                    );
+            run_on_new_glib_loop(async move {
+                // Create a future for copying the file with `gio::File`. This also creates a progress stream.
+                let (gio_copy_fut, mut progress_stream) = from.copy_future(
+                    &to,
+                    gio::FileCopyFlags::OVERWRITE | gio::FileCopyFlags::ALL_METADATA,
+                    glib::Priority::LOW,
+                );
 
-                    let copy_fut = gio_copy_fut.map(|result| result.map_err(GioCopyError::GLib));
+                let copy_fut = gio_copy_fut.map(|result| result.map_err(GioCopyError::GLib));
 
-                    let progress_fut = async {
-                        while let Some((current_bytes, _)) = progress_stream.next().await {
-                            _ = progress_tx.send(current_bytes);
-                        }
-
-                        drop(progress_tx);
-                        futures::future::pending::<()>().await;
-                    };
-
-                    if let Some(result) = run_pausable(copy_fut, progress_fut, pause_rx).await {
-                        _ = tx.send(result.map(|_| ()));
+                let progress_fut = async {
+                    while let Some((current_bytes, _)) = progress_stream.next().await {
+                        _ = progress_tx.send(current_bytes);
                     }
-                    glib_loop2.quit();
-                });
 
-                glib_loop.run();
+                    drop(progress_tx);
+                    futures::future::pending::<()>().await;
+                };
+
+                if let Some(result) = run_pausable(copy_fut, progress_fut, pause_rx).await {
+                    _ = tx.send(result.map(|_| ()));
+                }
             })
         });
 
@@ -1084,6 +1105,22 @@ mod tests {
         Context as CopyContext, Controller, GioCopyError, Op, OpKind, Progress, Skip, copy_outcome,
         run_pausable,
     };
+
+    // The thread running a gio copy's glib loop returns when the copy future panics.
+    #[test]
+    fn a_glib_loop_thread_returns_when_its_future_panics() {
+        let runner = std::thread::spawn(|| {
+            super::run_on_new_glib_loop(async {
+                yield_once().await;
+                panic!("the copy future panicked")
+            })
+        });
+
+        runner
+            .join()
+            .expect("the panic stays in the future")
+            .expect("the context is free for this thread");
+    }
 
     /// The only op of a copy of `from` to `to`, with nothing skipped, and its progress.
     fn single_copy(from: &Path, to: &Path) -> (Op, Progress) {
