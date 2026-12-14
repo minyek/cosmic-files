@@ -94,6 +94,10 @@ cargo test --locked --offline --verbose
 cargo test --locked --offline --verbose --all-features
 ```
 
+The operation tests make a bind mount and an overlay in a user namespace of their
+own, so the matrix needs unprivileged user namespaces and util-linux's `unshare`
+and `mount`; without them those tests fail and say so.
+
 Run full gates through the resource-managed detached workflow required by the
 project's operating instructions. Dependencies must be available in the local
 cache for offline builds.
