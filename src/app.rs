@@ -1854,7 +1854,7 @@ impl App {
         {
             self.progress_operations.clear();
         }
-        // Potentially show a notification
+        // The in-progress notification closes once nothing is pending.
         commands.push(self.update_notification());
         // Rescan and select based on operation
         commands.push(self.rescan_operation_selection(op_sel));
@@ -1918,6 +1918,8 @@ impl App {
         {
             self.progress_operations.clear();
         }
+        // The in-progress notification closes once nothing is pending.
+        tasks.push(self.update_notification());
         Task::batch(tasks)
     }
 
