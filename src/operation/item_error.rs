@@ -105,6 +105,13 @@ impl ErrorPolicy {
         self.skip(failure);
     }
 
+    /// Leaves a folder in place with everything under it, without listing it: the user chose
+    /// not to replace its destination.
+    pub fn leave_tree(&mut self, path: &Path) {
+        self.skipped_trees.insert(path.to_path_buf());
+        self.keep_source(path);
+    }
+
     /// Whether `path` is a skipped folder or lies under one.
     pub fn in_skipped_tree(&self, path: &Path) -> bool {
         !self.skipped_trees.is_empty()
@@ -156,8 +163,8 @@ pub fn retry_operations(operation: &Operation, failures: &[ItemFailure]) -> Vec<
             })
             .collect(),
         // Everything else has already left these sources, so moving them again moves only what
-        // was skipped, asks again about any file the user chose not to replace, and removes the
-        // folders that were kept for them.
+        // was skipped, asks again about any file or folder the user chose not to replace, and
+        // removes the folders that were kept for them.
         Operation::Move {
             paths,
             to,

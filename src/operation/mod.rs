@@ -1170,7 +1170,7 @@ impl Operation {
                                 let dir_name = get_directory_name(file_name);
                                 let mut new_dir = to.join(dir_name);
 
-                                if new_dir.exists()
+                                if name_is_taken(&new_dir)
                                     && let Some(new_dir_parent) = new_dir.parent()
                                 {
                                     new_dir = copy_unique_path(&new_dir, new_dir_parent);
@@ -2828,6 +2828,39 @@ mod tests {
         assert_eq!(fs::read_link(&link)?, Path::new("a/FileA"));
         assert_eq!(fs::read_to_string(&link)?, "a");
 
+        Ok(())
+    }
+
+    // Extracting to a folder name that a dangling symlink holds takes the next free name and
+    // leaves the link as it was.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn extract_skips_a_folder_name_held_by_a_dangling_symlink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fs = tempdir()?;
+        let archive_path = fs.path().join("archive.zip");
+        let link = fs.path().join("archive");
+        std::os::unix::fs::symlink(fs.path().join("missing"), &link)?;
+        {
+            let file = File::create(&archive_path)?;
+            let mut archive = zip::ZipWriter::new(file);
+            archive.start_file("FileB", zip::write::SimpleFileOptions::default())?;
+            archive.write_all(b"b")?;
+            archive.finish()?;
+        }
+
+        let (tx, _rx) = mpsc::channel(1);
+        Operation::Extract {
+            paths: Box::new([archive_path]),
+            to: fs.path().to_path_buf(),
+            password: None,
+        }
+        .perform(&sync::Mutex::new(tx).into(), Controller::default())
+        .await?;
+
+        assert_eq!(fs::read_link(&link)?, fs.path().join("missing"));
+        let extracted = fs.path().join(format!("archive ({} 1)", fl!("copy_noun")));
+        assert_eq!(fs::read_to_string(extracted.join("FileB"))?, "b");
         Ok(())
     }
 

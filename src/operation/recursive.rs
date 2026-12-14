@@ -213,16 +213,7 @@ impl Context {
         cleanup_ops.reverse();
         ops.append(&mut cleanup_ops);
 
-        // Count potential conflicts (files that would need replacement)
-        self.remaining_conflicts = ops
-            .iter()
-            .filter(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
-                ) && is_conflict(&op.to)
-            })
-            .count();
+        self.remaining_conflicts = count_conflicts(&ops);
 
         let total_ops = ops.len();
         'ops: for (current_ops, mut op) in ops.into_iter().enumerate() {
@@ -418,7 +409,11 @@ impl Context {
                     self.replace_result_opt = Some(replace_result);
                 }
                 op.skipped.normal.set(true);
-                self.policy.keep_source(&op.from);
+                if matches!(op.kind, OpKind::Mkdir) {
+                    self.policy.leave_tree(&op.from);
+                } else {
+                    self.policy.keep_source(&op.from);
+                }
                 Ok(ControlFlow::Break(OpResult::skip()))
             }
             ReplaceResult::Cancel => Ok(ControlFlow::Break(OpResult::cancelled())),
@@ -467,6 +462,32 @@ pub struct Op {
 /// does not report when it dangles or points at a folder.
 fn is_conflict(path: &Path) -> bool {
     path.is_file() || path.is_symlink()
+}
+
+/// How many items the Replace dialog may ask about. Nothing under a folder whose destination is
+/// a symlink is asked about: Replace makes that folder anew, and Skip leaves it whole.
+fn count_conflicts(ops: &[Op]) -> usize {
+    let mut linked_folders: Vec<&Path> = Vec::new();
+    let mut conflicts = 0;
+    for op in ops {
+        if linked_folders
+            .iter()
+            .any(|folder| op.to.starts_with(folder))
+        {
+            continue;
+        }
+        match op.kind {
+            OpKind::Mkdir if op.to.is_symlink() => {
+                linked_folders.push(&op.to);
+                conflicts += 1;
+            }
+            OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. } if is_conflict(&op.to) => {
+                conflicts += 1;
+            }
+            _ => {}
+        }
+    }
+    conflicts
 }
 
 impl Op {
@@ -542,6 +563,16 @@ impl Op {
                 }
             }
             OpKind::Mkdir => {
+                // A folder made through a symlink would fill whatever the link points at, so
+                // a symlink here is a name to replace, as it is for a file.
+                if self.to.is_symlink() {
+                    match ctx.replace(self).await? {
+                        ControlFlow::Continue(to) => {
+                            self.to = to;
+                        }
+                        ControlFlow::Break(flow) => return Ok(flow),
+                    }
+                }
                 compio::fs::create_dir_all(&self.to)
                     .await
                     .context("failed to create folder")?;
@@ -1171,7 +1202,10 @@ mod tests {
         assert!(poll_once(copy.as_mut()).is_pending());
         // It refuses new pauses before it reads the state, so a pause that lands as it starts
         // is either refused or found by that read.
-        assert!(!controller.is_pausable(), "the copy read the state before refusing pauses");
+        assert!(
+            !controller.is_pausable(),
+            "the copy read the state before refusing pauses"
+        );
 
         controller.cancel();
 

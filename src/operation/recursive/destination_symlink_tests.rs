@@ -261,3 +261,253 @@ async fn a_retried_copy_keeps_a_destination_that_appeared_after_its_failure() ->
     assert!(fs::symlink_metadata(&to)?.file_type().is_fifo());
     Ok(())
 }
+
+/// A source folder holding `a.txt`, and a folder that a destination link can point at.
+fn folder_with_a_file_and_a_target(dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let from = dir.join("src");
+    fs::create_dir(&from)?;
+    fs::write(from.join("a.txt"), b"a")?;
+    let target = dir.join("target");
+    fs::create_dir(&target)?;
+    Ok((from, target))
+}
+
+#[test(compio::test)]
+async fn a_folder_onto_a_symlink_to_a_folder_asks_and_keeps_it_on_skip() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, target) = folder_with_a_file_and_a_target(dir.path())?;
+    let link = dir.path().join("link");
+    symlink(&target, &link)?;
+    let asked = Rc::new(Cell::new(0));
+    let ctx = answering_replace(
+        Context::new(Controller::default()),
+        &asked,
+        ReplaceResult::Skip(false),
+    );
+
+    let (result, _skipped) = run(ctx, &from, &link, Method::Copy).await;
+
+    result.expect("skipping the replace ends the copy without an error");
+    assert_eq!(asked.get(), 1);
+    assert_eq!(fs::read_link(&link)?, target);
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn replacing_a_symlink_to_a_folder_makes_a_folder_and_leaves_the_target() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, target) = folder_with_a_file_and_a_target(dir.path())?;
+    let link = dir.path().join("link");
+    symlink(&target, &link)?;
+    let asked = Rc::new(Cell::new(0));
+    let ctx = answering_replace(
+        Context::new(Controller::default()),
+        &asked,
+        ReplaceResult::Replace(false),
+    );
+
+    let (result, _skipped) = run(ctx, &from, &link, Method::Copy).await;
+
+    result.expect("the copy replaces the link");
+    assert_eq!(asked.get(), 1);
+    assert!(!fs::symlink_metadata(&link)?.file_type().is_symlink());
+    assert_eq!(fs::read(link.join("a.txt"))?, b"a");
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn a_folder_move_onto_a_symlink_to_a_folder_keeps_its_source_on_skip() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, target) = folder_with_a_file_and_a_target(dir.path())?;
+    let link = dir.path().join("link");
+    symlink(&target, &link)?;
+    let asked = Rc::new(Cell::new(0));
+    let ctx = answering_replace(
+        Context::new(Controller::default()),
+        &asked,
+        ReplaceResult::Skip(false),
+    );
+
+    let (result, _skipped) = run(
+        ctx,
+        &from,
+        &link,
+        Method::Move {
+            cross_device_copy: false,
+        },
+    )
+    .await;
+
+    result.expect("skipping the replace ends the move without an error");
+    assert_eq!(asked.get(), 1);
+    assert_eq!(fs::read_link(&link)?, target);
+    assert_eq!(fs::read(from.join("a.txt"))?, b"a");
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
+    Ok(())
+}
+
+#[test(compio::test)]
+async fn a_folder_onto_a_dangling_symlink_asks() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, _target) = folder_with_a_file_and_a_target(dir.path())?;
+    let link = dir.path().join("link");
+    let missing = dir.path().join("missing");
+    symlink(&missing, &link)?;
+    let asked = Rc::new(Cell::new(0));
+    let ctx = answering_replace(
+        Context::new(Controller::default()),
+        &asked,
+        ReplaceResult::Skip(false),
+    );
+
+    let (result, skipped) = run(ctx, &from, &link, Method::Copy).await;
+
+    result.expect("skipping the replace ends the copy without an error");
+    assert_eq!(asked.get(), 1);
+    assert!(skipped.is_empty());
+    assert_eq!(fs::read_link(&link)?, missing);
+    Ok(())
+}
+
+// A symlink to a folder deeper in the tree asks as well, and Skip leaves everything under it.
+#[test(compio::test)]
+async fn a_nested_folder_onto_a_symlink_to_a_folder_asks_once_and_skips_its_contents()
+-> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, target) = folder_with_a_file_and_a_target(dir.path())?;
+    fs::create_dir_all(from.join("sub/deeper"))?;
+    fs::write(from.join("sub/b.txt"), b"b")?;
+    fs::write(from.join("sub/deeper/c.txt"), b"c")?;
+    let dst = dir.path().join("dst");
+    fs::create_dir(&dst)?;
+    symlink(&target, dst.join("sub"))?;
+    let asked = Rc::new(Cell::new(0));
+    let ctx = answering_replace(
+        Context::new(Controller::default()),
+        &asked,
+        ReplaceResult::Skip(false),
+    );
+
+    let (result, skipped) = run(ctx, &from, &dst, Method::Copy).await;
+
+    result.expect("skipping the replace ends the copy without an error");
+    assert_eq!(asked.get(), 1);
+    assert!(skipped.is_empty());
+    assert_eq!(fs::read(dst.join("a.txt"))?, b"a");
+    assert_eq!(fs::read_link(dst.join("sub"))?, target);
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
+    Ok(())
+}
+
+/// Copies or moves `from` to `to`, answering Skip to each Replace dialog, and returns the
+/// count each dialog was given.
+async fn conflict_counts(from: &Path, to: &Path, method: Method) -> Vec<usize> {
+    let counts = Rc::new(RefCell::new(Vec::new()));
+    let ctx = Context::new(Controller::default()).on_replace({
+        let counts = counts.clone();
+        move |_op, count| {
+            counts.borrow_mut().push(count);
+            Box::pin(async { ReplaceResult::Skip(false) })
+        }
+    });
+    let (result, _skipped) = run(ctx, from, to, method).await;
+    result.expect("skipping each replace ends the operation without an error");
+    counts.take()
+}
+
+// The count beside Apply to all counts a folder whose destination is a symlink, as it counts a
+// file, and not a folder that merges into a real one.
+#[test(compio::test)]
+async fn the_conflict_count_includes_a_folder_onto_a_symlink() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, dst) = folders(dir.path())?;
+    fs::create_dir(from.join("sub"))?;
+    fs::write(from.join("a.txt"), b"a")?;
+    fs::write(dst.join("a.txt"), b"old")?;
+    symlink(dir.path().join("missing"), dst.join("sub"))?;
+
+    let counts = conflict_counts(&from, &dst, Method::Copy).await;
+
+    assert_eq!(counts.first(), Some(&2));
+    Ok(())
+}
+
+// Skipping a nested folder in a move keeps it in the source, with the folder that holds it, and
+// moves the rest.
+#[test(compio::test)]
+async fn a_move_that_skips_a_nested_folder_onto_a_symlink_keeps_the_folder_above_it()
+-> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, target) = folder_with_a_file_and_a_target(dir.path())?;
+    fs::create_dir(from.join("sub"))?;
+    fs::write(from.join("sub/b.txt"), b"b")?;
+    let dst = dir.path().join("dst");
+    fs::create_dir(&dst)?;
+    symlink(&target, dst.join("sub"))?;
+    let asked = Rc::new(Cell::new(0));
+    let ctx = answering_replace(
+        Context::new(Controller::default()),
+        &asked,
+        ReplaceResult::Skip(false),
+    );
+
+    let (result, skipped) = run(
+        ctx,
+        &from,
+        &dst,
+        Method::Move {
+            cross_device_copy: false,
+        },
+    )
+    .await;
+
+    result.expect("skipping the replace ends the move without an error");
+    assert_eq!(asked.get(), 1);
+    assert!(skipped.is_empty());
+    assert_eq!(fs::read(from.join("sub/b.txt"))?, b"b");
+    assert_eq!(fs::read(dst.join("a.txt"))?, b"a");
+    assert_eq!(fs::read_link(dst.join("sub"))?, target);
+    Ok(())
+}
+
+// Nothing under a folder whose destination is a symlink is asked about, so the count beside
+// Apply to all leaves it out.
+#[test(compio::test)]
+async fn the_conflict_count_leaves_out_what_lies_under_a_folder_onto_a_symlink() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, target) = folder_with_a_file_and_a_target(dir.path())?;
+    fs::write(target.join("a.txt"), b"t")?;
+    let link = dir.path().join("link");
+    symlink(&target, &link)?;
+
+    let counts = conflict_counts(&from, &link, Method::Copy).await;
+
+    assert_eq!(counts, [1]);
+    Ok(())
+}
+
+// A move counts a file and a symlink whose destinations are taken, and not its cleanup of the
+// sources.
+#[test(compio::test)]
+async fn the_conflict_count_of_a_move_counts_its_files_and_symlinks() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, dst) = folders(dir.path())?;
+    fs::write(from.join("a.txt"), b"a")?;
+    symlink("anywhere", from.join("l"))?;
+    fs::write(dst.join("a.txt"), b"old")?;
+    fs::write(dst.join("l"), b"old")?;
+
+    let counts = conflict_counts(
+        &from,
+        &dst,
+        Method::Move {
+            cross_device_copy: false,
+        },
+    )
+    .await;
+
+    assert_eq!(counts.first(), Some(&2));
+    Ok(())
+}
