@@ -645,15 +645,17 @@ fn on_another_device(near: &Path) -> io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(folder)
 }
 
-// A drag-and-drop move onto another device copies: every source file stays, and so does the
-// folder holding it, whose removal is asked about and, once skipped, is listed, so the drag does
-// not end as a success. Each such failure is a failed source removal.
+// A drag-and-drop move onto another device copies, so nothing of its source goes: not its files,
+// the folders holding them, its symbolic links or its empty folders, and nothing is asked or
+// listed about them.
 #[cfg(unix)]
 #[test(compio::test)]
-async fn cross_device_copy_keeps_its_source_files_and_lists_their_folders() -> io::Result<()> {
+async fn cross_device_copy_keeps_its_source_whole() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let src = dir.path().join("src");
     write_files(&src.join("inner"), &["a.txt"])?;
+    fs::create_dir(src.join("empty"))?;
+    std::os::unix::fs::symlink("inner/a.txt", src.join("link"))?;
     let other = on_another_device(dir.path())?;
     let dst = other.path().join("src");
     let asked = Asked::default();
@@ -671,12 +673,15 @@ async fn cross_device_copy_keeps_its_source_files_and_lists_their_folders() -> i
     )
     .await;
 
-    result.expect("a copy onto another device carries on past the folders it keeps");
+    result.expect("a copy onto another device keeps its source and succeeds");
     assert_eq!(fs::read(src.join("inner/a.txt"))?, b"a.txt");
+    assert!(src.join("empty").is_dir(), "the empty source folder went");
+    assert!(src.join("link").is_symlink(), "the source link went");
     assert_eq!(fs::read(dst.join("inner/a.txt"))?, b"a.txt");
-    assert_eq!(paths(&asked.borrow()), [src.join("inner")]);
-    assert_eq!(paths(&skipped), [src.join("inner")]);
-    assert!(skipped.iter().all(|failure| failure.removal));
+    assert!(dst.join("empty").is_dir());
+    assert!(dst.join("link").is_symlink());
+    assert!(asked.borrow().is_empty());
+    assert!(skipped.is_empty());
     Ok(())
 }
 
@@ -755,5 +760,362 @@ async fn a_move_cancelled_while_it_removes_reports_only_the_sources_it_removed()
     assert!(result.is_err(), "a cancelled move is not a success");
     assert_eq!(paths(&asked.borrow()), [src.join("half/x.txt")]);
     assert_eq!(moved, [src.join("a.txt")]);
+    Ok(())
+}
+
+// A drag onto a folder on the source's own device moves, also when the name it lands on is a
+// symbolic link to a folder on another device: Replace replaces the link, so the move writes into
+// the source's device.
+#[cfg(unix)]
+#[test(compio::test)]
+async fn a_drag_onto_a_link_to_another_device_on_its_own_device_moves() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("src/photos");
+    write_files(&src, &["a.jpg"])?;
+    let dst = dir.path().join("dst");
+    fs::create_dir(&dst)?;
+    let other = on_another_device(dir.path())?;
+    fs::create_dir(other.path().join("elsewhere"))?;
+    std::os::unix::fs::symlink(other.path().join("elsewhere"), dst.join("photos"))?;
+    let asked = Asked::default();
+    let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+        ErrorResolution::Skip(false)
+    })
+    .on_replace(|_op, _count| Box::pin(async { ReplaceResult::Replace(true) }));
+
+    let (result, moved, skipped) = run_moving(
+        ctx,
+        [(src.clone(), dst.join("photos"))],
+        Method::Move {
+            cross_device_copy: true,
+        },
+    )
+    .await;
+
+    result.expect("the drag succeeds");
+    assert!(
+        !dst.join("photos").is_symlink(),
+        "the link was not replaced"
+    );
+    assert_eq!(fs::read(dst.join("photos/a.jpg"))?, b"a.jpg");
+    assert!(
+        !src.exists(),
+        "a drag on one device kept its source; moved: {moved:?}"
+    );
+    assert_eq!(moved, [src]);
+    assert!(skipped.is_empty() && asked.borrow().is_empty());
+    Ok(())
+}
+
+/// Set in a child that `rerun_with_mounts` starts, to the folder of the test it runs again.
+#[cfg(target_os = "linux")]
+const MOUNTED: &str = "COSMIC_OPERATION_MOUNT_TEST_DIRECTORY";
+
+/// Runs the test named `test` again in a child that is root only in its own user and mount
+/// namespace, once `mounts`, a shell command given `dir` as `$1`, made there the mounts the test
+/// cannot make in its own, and fails unless the child ran that test and it passed. `unshare` stands
+/// in for the privilege a mount needs.
+#[cfg(target_os = "linux")]
+fn rerun_with_mounts(dir: &Path, mounts: &str, test: &str) -> io::Result<()> {
+    let output = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+        .arg(format!(
+            r#"{mounts} && exec "$2" --exact "$3" --nocapture --test-threads=1"#
+        ))
+        .arg("sh")
+        .arg(dir)
+        .arg(std::env::current_exe()?)
+        .arg(format!("operation::recursive::item_error_tests::{test}"))
+        .env(MOUNTED, dir)
+        .output()
+        .map_err(|err| io::Error::new(err.kind(), format!("failed to run unshare: {err}")))?;
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        log.contains("running 1 test"),
+        "the child did not run the test, which needs unprivileged user namespaces and util-linux's \
+         unshare and mount: {log}"
+    );
+    assert!(output.status.success(), "{log}");
+    Ok(())
+}
+
+// A drag between two mounts of one filesystem copies, as one onto another device does: a hard
+// link or rename between the mounts fails although both report one device, so the source stays
+// whole and nothing is asked.
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn a_drag_onto_a_bind_mount_keeps_its_source_whole() -> io::Result<()> {
+    if let Some(dir) = std::env::var_os(MOUNTED).map(PathBuf::from) {
+        let (src, dst) = (dir.join("fs/src"), dir.join("bind"));
+        let asked = Asked::default();
+        let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+            ErrorResolution::Skip(false)
+        });
+        let (result, moved, skipped) = run_moving(
+            ctx,
+            [(src.clone(), dst.clone())],
+            Method::Move {
+                cross_device_copy: true,
+            },
+        )
+        .await;
+        result.expect("a drag across mounts keeps its source and succeeds");
+        assert_eq!(fs::read(src.join("inner/a.txt"))?, b"a.txt");
+        assert!(src.join("empty").is_dir(), "the empty source folder went");
+        assert!(src.join("link").is_symlink(), "the source link went");
+        assert_eq!(fs::read(dst.join("inner/a.txt"))?, b"a.txt");
+        assert!(moved.is_empty() && skipped.is_empty() && asked.borrow().is_empty());
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    write_files(&dir.path().join("fs/src/inner"), &["a.txt"])?;
+    fs::create_dir(dir.path().join("fs/src/empty"))?;
+    std::os::unix::fs::symlink("inner/a.txt", dir.path().join("fs/src/link"))?;
+    fs::create_dir(dir.path().join("fs/other"))?;
+    fs::create_dir(dir.path().join("bind"))?;
+    rerun_with_mounts(
+        dir.path(),
+        r#"mount --bind "$1/fs/other" "$1/bind""#,
+        "a_drag_onto_a_bind_mount_keeps_its_source_whole",
+    )
+}
+
+// A drag of a file within one overlay moves it, although overlayfs reports for the file the device
+// of the layer that stores it and for every folder the overlay's own: a hard link or rename within
+// the overlay works. A child makes the overlay, its layers on two filesystems that end with it.
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn a_drag_within_an_overlay_moves() -> io::Result<()> {
+    if let Some(dir) = std::env::var_os(MOUNTED).map(PathBuf::from) {
+        let merged = dir.join("merged");
+        let (src, dst) = (merged.join("a.txt"), merged.join("dst/a.txt"));
+        fs::write(&src, b"a.txt")?;
+        let asked = Asked::default();
+        let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+            ErrorResolution::Skip(false)
+        });
+        let (result, moved, skipped) = run_moving(
+            ctx,
+            [(src.clone(), dst.clone())],
+            Method::Move {
+                cross_device_copy: true,
+            },
+        )
+        .await;
+        result.expect("the drag succeeds");
+        assert!(!src.exists(), "a drag within one overlay kept its source");
+        assert_eq!(fs::read(&dst)?, b"a.txt");
+        assert_eq!(moved, [src]);
+        assert!(skipped.is_empty() && asked.borrow().is_empty());
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    for folder in ["lower", "rw", "merged"] {
+        fs::create_dir(dir.path().join(folder))?;
+    }
+    rerun_with_mounts(
+        dir.path(),
+        r#"mount -t tmpfs none "$1/lower" && mount -t tmpfs none "$1/rw" && mkdir "$1/rw/upper" "$1/rw/work" "$1/lower/dst" && mount -t overlay overlay -o "lowerdir=$1/lower,upperdir=$1/rw/upper,workdir=$1/rw/work" "$1/merged""#,
+        "a_drag_within_an_overlay_moves",
+    )
+}
+
+// A move whose item reached its destination but whose source could not be removed asks about
+// that removal and, once skipped, lists it as a failed source removal, keeping the source.
+#[cfg(unix)]
+#[test(compio::test)]
+async fn a_source_that_cannot_be_removed_is_listed_as_a_failed_removal() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+    write_files(&src, &["a.txt"])?;
+    let mode = Mode::set(&src, 0o555)?;
+    let asked = Asked::default();
+    let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+        ErrorResolution::Skip(false)
+    });
+
+    let (result, skipped) = run(ctx, &src, &dst, MOVE).await;
+    drop(mode);
+
+    result.expect("the move carries on past a source it could not remove");
+    assert_eq!(fs::read(dst.join("a.txt"))?, b"a.txt");
+    assert_eq!(fs::read(src.join("a.txt"))?, b"a.txt");
+    assert_eq!(paths(&asked.borrow()), [src.join("a.txt")]);
+    assert_eq!(paths(&skipped), [src.join("a.txt")]);
+    assert!(skipped[0].removal);
+    Ok(())
+}
+
+// A dragged symbolic link onto another device stays in its source, even when its target is on
+// that device: the link, not its target, is what moves.
+#[cfg(unix)]
+#[test(compio::test)]
+async fn a_dragged_link_onto_another_device_stays_even_when_its_target_is_there() -> io::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let other = on_another_device(dir.path())?;
+    let target = other.path().join("target.txt");
+    fs::write(&target, b"t")?;
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link)?;
+    let asked = Asked::default();
+    let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+        ErrorResolution::Skip(false)
+    });
+
+    let (result, moved, skipped) = run_moving(
+        ctx,
+        [(link.clone(), other.path().join("link"))],
+        Method::Move {
+            cross_device_copy: true,
+        },
+    )
+    .await;
+
+    result.expect("the drag succeeds");
+    assert!(link.is_symlink(), "the dragged link went from its source");
+    assert!(other.path().join("link").is_symlink());
+    assert!(moved.is_empty(), "moved: {moved:?}");
+    assert!(skipped.is_empty() && asked.borrow().is_empty());
+    Ok(())
+}
+
+// A keyboard move onto another device removes its source whole: only a drag copies.
+#[cfg(unix)]
+#[test(compio::test)]
+async fn a_move_onto_another_device_removes_its_source_whole() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("src");
+    write_files(&src.join("inner"), &["a.txt"])?;
+    fs::create_dir(src.join("empty"))?;
+    std::os::unix::fs::symlink("inner/a.txt", src.join("link"))?;
+    let other = on_another_device(dir.path())?;
+    let dst = other.path().join("src");
+    let asked = Asked::default();
+    let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+        ErrorResolution::Skip(false)
+    });
+
+    let (result, moved, skipped) = run_moving(ctx, [(src.clone(), dst.clone())], MOVE).await;
+
+    result.expect("the move succeeds");
+    assert!(!src.exists(), "a move onto another device kept its source");
+    assert_eq!(fs::read(dst.join("inner/a.txt"))?, b"a.txt");
+    assert!(dst.join("empty").is_dir());
+    assert!(dst.join("link").is_symlink());
+    assert_eq!(moved, [src]);
+    assert!(skipped.is_empty() && asked.borrow().is_empty());
+    Ok(())
+}
+
+// A drag within one overlay onto a file of the same name moves once Replace is chosen: the file it
+// replaces is judged by the folder holding it, since overlayfs reports for a file the device of
+// the layer that stores it.
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn a_drag_within_an_overlay_onto_a_file_it_replaces_moves() -> io::Result<()> {
+    if let Some(dir) = std::env::var_os(MOUNTED).map(PathBuf::from) {
+        let merged = dir.join("merged");
+        let (src, dst) = (merged.join("a.txt"), merged.join("dst/a.txt"));
+        fs::write(&src, b"new")?;
+        let asked = Asked::default();
+        let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+            ErrorResolution::Skip(false)
+        })
+        .on_replace(|_op, _count| Box::pin(async { ReplaceResult::Replace(false) }));
+        let (result, moved, skipped) = run_moving(
+            ctx,
+            [(src.clone(), dst.clone())],
+            Method::Move {
+                cross_device_copy: true,
+            },
+        )
+        .await;
+        result.expect("the drag succeeds");
+        assert!(!src.exists(), "a drag within one overlay kept its source");
+        assert_eq!(fs::read(&dst)?, b"new");
+        assert_eq!(moved, [src]);
+        assert!(skipped.is_empty() && asked.borrow().is_empty());
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    for folder in ["lower", "rw", "merged"] {
+        fs::create_dir(dir.path().join(folder))?;
+    }
+    rerun_with_mounts(
+        dir.path(),
+        r#"mount -t tmpfs none "$1/lower" && mount -t tmpfs none "$1/rw" && mkdir "$1/rw/upper" "$1/rw/work" "$1/lower/dst" && echo old > "$1/lower/dst/a.txt" && mount -t overlay overlay -o "lowerdir=$1/lower,upperdir=$1/rw/upper,workdir=$1/rw/work" "$1/merged""#,
+        "a_drag_within_an_overlay_onto_a_file_it_replaces_moves",
+    )
+}
+
+// A dragged symbolic link to a folder stays in its source when dropped on the device of that
+// folder: the link is stored in the folder holding it, and the link is what moves.
+#[cfg(unix)]
+#[test(compio::test)]
+async fn a_dragged_link_to_a_folder_onto_the_device_of_that_folder_stays() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let other = on_another_device(dir.path())?;
+    let target = other.path().join("target");
+    fs::create_dir(&target)?;
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link)?;
+    let asked = Asked::default();
+    let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+        ErrorResolution::Skip(false)
+    });
+
+    let (result, moved, skipped) = run_moving(
+        ctx,
+        [(link.clone(), other.path().join("link"))],
+        Method::Move {
+            cross_device_copy: true,
+        },
+    )
+    .await;
+
+    result.expect("the drag succeeds");
+    assert!(link.is_symlink(), "the dragged link went from its source");
+    assert!(other.path().join("link").is_symlink());
+    assert!(moved.is_empty(), "moved: {moved:?}");
+    assert!(skipped.is_empty() && asked.borrow().is_empty());
+    Ok(())
+}
+
+// A drag out of a folder reached through a symbolic link moves when it lands on the device that
+// folder is on: the folder is judged where the link leads.
+#[cfg(unix)]
+#[test(compio::test)]
+async fn a_drag_out_of_a_linked_folder_onto_its_own_device_moves() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let other = on_another_device(dir.path())?;
+    write_files(&other.path().join("photos"), &["a.jpg"])?;
+    fs::create_dir(other.path().join("dst"))?;
+    let linked = dir.path().join("photos");
+    std::os::unix::fs::symlink(other.path().join("photos"), &linked)?;
+    let src = linked.join("a.jpg");
+    let asked = Asked::default();
+    let ctx = answering(Context::new(Controller::default()), &asked, |_| {
+        ErrorResolution::Skip(false)
+    });
+
+    let (result, moved, skipped) = run_moving(
+        ctx,
+        [(src.clone(), other.path().join("dst/a.jpg"))],
+        Method::Move {
+            cross_device_copy: true,
+        },
+    )
+    .await;
+
+    result.expect("the drag succeeds");
+    assert!(!src.exists(), "a drag on one device kept its source");
+    assert_eq!(fs::read(other.path().join("dst/a.jpg"))?, b"a.jpg");
+    assert_eq!(moved, [src]);
+    assert!(skipped.is_empty() && asked.borrow().is_empty());
     Ok(())
 }

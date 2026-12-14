@@ -289,8 +289,8 @@ pub fn retry_operations(operation: &Operation, failures: &[ItemFailure]) -> Vec<
             .map(|(to, paths)| Operation::Copy { paths, to })
             .collect(),
         // A drag-and-drop move may have copied onto another device and kept every source, so
-        // only the skipped items go again; one whose source alone failed to go was copied
-        // already, and moving it again would only copy it again.
+        // only the skipped items go again; one whose source alone failed to go has reached its
+        // destination already, and is left out.
         Operation::Move {
             cross_device_copy: true,
             ..

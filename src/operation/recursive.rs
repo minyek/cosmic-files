@@ -45,6 +45,7 @@ fn is_gvfs_fuse_path(path: &std::path::Path) -> bool {
     dirs::runtime_dir().is_some_and(|dir| path.starts_with(dir.join("gvfs")))
 }
 
+#[derive(Clone, Copy)]
 pub enum Method {
     Copy,
     Move { cross_device_copy: bool },
@@ -147,6 +148,19 @@ impl Context {
                 continue;
             }
 
+            // A drag onto another device copies: nothing of its source is removed afterwards, links
+            // and empty folders included, so it is walked as a copy.
+            let method = if matches!(
+                method,
+                Method::Move {
+                    cross_device_copy: true
+                }
+            ) && crosses_devices(&from_parent, &to_parent)
+            {
+                Method::Copy
+            } else {
+                method
+            };
             let mut walk = SourceWalk::new(from_parent.clone(), to_parent);
             while let Some(found) = walk.next() {
                 self.controller
@@ -427,6 +441,78 @@ pub struct Op {
     pub is_cleanup: bool,
     /// Whether the running copy created `to`, so that only a copy that made it removes it.
     to_created: bool,
+}
+
+/// Whether `to` is on another device or mount than `from`, so that a hard link or rename between
+/// them fails. Each is judged by the folder that stores it: itself when it is a folder, else the
+/// folder holding it, which for `to` is the nearest one that exists. A file or symlink is not
+/// judged by itself: a copy replaces one at `to`, and overlayfs reports for a file the device of
+/// the layer it is stored in but for a folder its own.
+#[cfg(unix)]
+fn crosses_devices(from: &Path, to: &Path) -> bool {
+    let Some(from_place) = stored_in(from).and_then(storage_place) else {
+        return false;
+    };
+    stored_in(to)
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .find_map(storage_place)
+        .is_some_and(|to_place| to_place != from_place)
+}
+
+#[cfg(not(unix))]
+fn crosses_devices(_from: &Path, _to: &Path) -> bool {
+    false
+}
+
+/// `path` when it is a folder, not a symlink to one; else the folder that holds it.
+#[cfg(unix)]
+fn stored_in(path: &Path) -> Option<&Path> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        Some(path)
+    } else {
+        path.parent()
+    }
+}
+
+/// The device of the folder `path`, and its mount where the kernel reports one: two mounts of one
+/// filesystem share a device.
+#[cfg(unix)]
+fn storage_place(path: &Path) -> Option<(u64, Option<u64>)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((fs::metadata(path).ok()?.dev(), mount_id(path)))
+}
+
+#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+fn mount_id(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut statx = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            libc::STATX_MNT_ID,
+            statx.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // The call succeeded, so it filled the struct.
+    let statx = unsafe { statx.assume_init() };
+    (statx.stx_mask & libc::STATX_MNT_ID != 0).then_some(statx.stx_mnt_id)
+}
+
+#[cfg(all(
+    unix,
+    not(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))
+))]
+fn mount_id(_path: &Path) -> Option<u64> {
+    None
 }
 
 /// Whether `path` holds what a copy offers to replace: a file, or a symlink, which `is_file`

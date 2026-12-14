@@ -8915,9 +8915,9 @@ mod tests {
         );
     }
 
-    // A drag-and-drop move's failed source removals reached their destination already: onto
-    // another device they are source folders the drag kept, so Retry skipped leaves them out
-    // and retries the rest, and a drag whose only skips are removals retries nothing.
+    // A drag-and-drop move's failed source removals reached their destination already, so Retry
+    // skipped leaves them out and retries the rest, and a drag whose only skips are removals
+    // retries nothing.
     #[test]
     fn retry_skipped_of_a_drag_leaves_out_the_sources_it_failed_to_remove() {
         let drag = || Operation::Move {
