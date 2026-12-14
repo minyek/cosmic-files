@@ -126,6 +126,29 @@ fn cap_operation_history<V>(history: &mut BTreeMap<u64, V>) {
     }
 }
 
+/// Closes the in-progress notification off the UI thread.
+#[cfg(feature = "notify")]
+async fn close_notification(notification: Arc<std::sync::Mutex<notify_rust::NotificationHandle>>) {
+    tokio::task::spawn_blocking(move || {
+        //TODO: this is nasty
+        let notification_mutex = Arc::try_unwrap(notification).unwrap();
+        let notification = notification_mutex.into_inner().unwrap();
+        notification.close();
+    })
+    .await
+    .unwrap();
+}
+
+/// Ends the process once the app may exit. Under test it panics instead, so that a test can tell
+/// that the app exited, and an exit that a test does not expect fails it instead of ending the
+/// whole test run with success.
+fn exit_process() -> ! {
+    if cfg!(test) {
+        panic!("the app exited");
+    }
+    process::exit(0)
+}
+
 /// The retry an ExtractPassword dialog resolves to, or `None` when the failed operation
 /// cannot be retried: evicted from the capped history, or not an extract.
 fn retry_extract_with_password<C, E>(
@@ -739,7 +762,7 @@ pub enum Message {
     NetworkResult(MounterKey, String, Result<bool, String>),
     NewItem(Option<Entity>, bool),
     #[cfg(feature = "notify")]
-    Notification(Arc<std::sync::Mutex<notify_rust::NotificationHandle>>),
+    Notification(Option<Arc<std::sync::Mutex<notify_rust::NotificationHandle>>>),
     NotifyEvents(Vec<DebouncedEvent>),
     NotifyWatcher(WatcherWrapper),
     OpenTerminal(Option<Entity>),
@@ -1113,6 +1136,7 @@ pub struct App {
     context_page: ContextPage,
     dialog_pages: DialogPages,
     dialog_text_input: widget::Id,
+    exit_started: Option<u64>,
     key_binds: HashMap<KeyBind, Action>,
     margin: FxHashMap<window::Id, (f32, f32, f32, f32)>,
     mime_app_cache: MimeAppCache,
@@ -1122,7 +1146,11 @@ pub struct App {
     network_drive_connecting: Option<(MounterKey, String)>,
     network_drive_input: String,
     #[cfg(feature = "notify")]
+    notification_asked: bool,
+    #[cfg(feature = "notify")]
     notification_opt: Option<Arc<std::sync::Mutex<notify_rust::NotificationHandle>>>,
+    #[cfg(feature = "notify")]
+    notification_requested: bool,
     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
     overlap: FxHashMap<String, (window::Id, Rectangle)>,
     pending_operation_id: u64,
@@ -1791,6 +1819,12 @@ impl App {
         self.pending_operation_id += 1;
         if operation.show_progress_notification() {
             self.progress_operations.insert(id);
+        }
+        // An operation that starts after the window closed is shown by the in-progress
+        // notification too.
+        #[cfg(feature = "notify")]
+        if matches!(self.mode, Mode::App) && self.core.main_window_id().is_none() {
+            self.ask_for_notification();
         }
         self.pending_operations
             .insert(id, (operation.clone(), controller.clone()));
@@ -2564,26 +2598,67 @@ impl App {
         }
     }
 
+    /// Once nothing is pending, asks the app to exit, which it does when its window is closed,
+    /// closing the in-progress notification on the way out. The desktop has no window to close
+    /// and stays, so it closes the notification at once.
     fn update_notification(&mut self) -> Task<Message> {
-        // Handle closing notification if there are no operations
-        if self.pending_operations.is_empty() {
-            #[cfg(feature = "notify")]
-            if let Some(notification_arc) = self.notification_opt.take() {
-                return Task::future(async move {
-                    tokio::task::spawn_blocking(move || {
-                        //TODO: this is nasty
-                        let notification_mutex = Arc::try_unwrap(notification_arc).unwrap();
-                        let notification = notification_mutex.into_inner().unwrap();
-                        notification.close();
-                    })
-                    .await
-                    .unwrap();
-                    cosmic::action::app(Message::MaybeExit)
-                });
+        if !self.pending_operations.is_empty() {
+            return Task::none();
+        }
+        match self.mode {
+            Mode::App => Task::done(cosmic::action::app(Message::MaybeExit)),
+            Mode::Desktop => {
+                #[cfg(feature = "notify")]
+                if let Some(notification) = self.notification_opt.take() {
+                    return iced::Task::future(close_notification(notification)).discard();
+                }
+                Task::none()
             }
         }
+    }
 
-        Task::none()
+    /// Asks, while the window is closed, for the in-progress notification, which the exit then
+    /// waits for. It is asked for once: the subscription that shows it runs on until the app exits.
+    #[cfg(feature = "notify")]
+    fn ask_for_notification(&mut self) {
+        if !self.notification_asked {
+            self.notification_asked = true;
+            self.notification_requested = true;
+        }
+    }
+
+    /// Whether the in-progress notification was asked for since the window closed, so that the
+    /// subscription that shows it runs until the app exits and never shows a second one.
+    fn notification_asked_for(&self) -> bool {
+        #[cfg(feature = "notify")]
+        {
+            self.notification_asked
+        }
+        #[cfg(not(feature = "notify"))]
+        {
+            false
+        }
+    }
+
+    /// Whether the in-progress notification asked for while the window is closed is still being
+    /// shown, so that the app has neither its handle nor its failure yet.
+    fn notification_awaited(&self) -> bool {
+        #[cfg(feature = "notify")]
+        {
+            self.notification_requested
+        }
+        #[cfg(not(feature = "notify"))]
+        {
+            false
+        }
+    }
+
+    /// Whether the app may exit: its window is closed, nothing is pending, and it knows whether
+    /// there is an in-progress notification to close.
+    fn exit_ready(&self) -> bool {
+        self.core.main_window_id().is_none()
+            && self.pending_operations.is_empty()
+            && !self.notification_awaited()
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -3189,6 +3264,7 @@ impl Application for App {
             context_page: ContextPage::Preview(None, PreviewKind::Selected),
             dialog_pages: DialogPages::new(),
             dialog_text_input: widget::Id::new("Dialog Text Input"),
+            exit_started: None,
             key_binds,
             margin: FxHashMap::default(),
             // Populated off-thread so scanning every desktop entry never blocks startup.
@@ -3199,7 +3275,11 @@ impl Application for App {
             network_drive_connecting: None,
             network_drive_input: String::new(),
             #[cfg(feature = "notify")]
+            notification_asked: false,
+            #[cfg(feature = "notify")]
             notification_opt: None,
+            #[cfg(feature = "notify")]
+            notification_requested: false,
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             overlap: FxHashMap::default(),
             pending_operation_id: 0,
@@ -4082,16 +4162,33 @@ impl Application for App {
                 }
             }
             Message::MaybeExit => {
-                if self.core.main_window_id().is_none() && self.pending_operations.is_empty() {
-                    return Task::future(async {
+                // A second request would end the app before the first has closed the notification.
+                if self.exit_started.is_none() && self.exit_ready() {
+                    // Remembers how many operations had started, to tell when one starts meanwhile.
+                    self.exit_started = Some(self.pending_operation_id);
+                    #[cfg(feature = "notify")]
+                    let notification_opt = self.notification_opt.take();
+                    return Task::future(async move {
+                        #[cfg(feature = "notify")]
+                        if let Some(notification) = notification_opt {
+                            close_notification(notification).await;
+                        }
                         crate::persistence::flush().await;
                         cosmic::action::app(Message::PersistenceFlushed)
                     });
                 }
             }
             Message::PersistenceFlushed => {
-                if self.core.main_window_id().is_none() && self.pending_operations.is_empty() {
-                    process::exit(0);
+                // An operation that started while the exit ran keeps the app, and its end asks to
+                // exit again.
+                let started_at = self.exit_started.take();
+                if self.exit_ready() {
+                    // An operation that started while the exit ran may have shown a notification
+                    // that this exit did not close, so the exit runs again to close it.
+                    if started_at != Some(self.pending_operation_id) {
+                        return self.update(Message::MaybeExit);
+                    }
+                    exit_process();
                 }
             }
             Message::LaunchUrl(url) => match open::that_detached(&url) {
@@ -4287,8 +4384,11 @@ impl Application for App {
                 }
             }
             #[cfg(feature = "notify")]
-            Message::Notification(notification) => {
-                self.notification_opt = Some(notification);
+            Message::Notification(notification_opt) => {
+                self.notification_requested = false;
+                self.notification_opt = notification_opt;
+                // The last operation may have ended while the notification was being shown.
+                return self.update_notification();
             }
             Message::NotifyEvents(events) => {
                 log::debug!("{events:?}");
@@ -5577,6 +5677,10 @@ impl Application for App {
             Message::WindowClose => {
                 if let Some(window_id) = self.core.main_window_id() {
                     self.core.set_main_window_id(None);
+                    #[cfg(feature = "notify")]
+                    if !self.pending_operations.is_empty() {
+                        self.ask_for_notification();
+                    }
                     return Task::batch([
                         window::close(window_id),
                         Task::future(async move { cosmic::action::app(Message::MaybeExit) }),
@@ -7862,7 +7966,7 @@ impl Application for App {
                 })
         }));
 
-        if !self.pending_operations.is_empty() {
+        if !self.pending_operations.is_empty() || self.notification_asked_for() {
             //TODO: inhibit suspend/shutdown?
 
             if self.core.main_window_id().is_some() {
@@ -7878,7 +7982,8 @@ impl Application for App {
                     );
                 }
             } else {
-                // Handle notification when window is closed and operations are in progress
+                // While the window is closed, the in-progress notification is shown once, and the
+                // app is told whether it was, so that it can close it before it exits.
                 #[cfg(feature = "notify")]
                 {
                     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -7889,30 +7994,31 @@ impl Application for App {
                             stream::channel(
                                 1,
                                 move |mut msg_tx: futures::channel::mpsc::Sender<_>| async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        match notify_rust::Notification::new()
+                                    let shown = tokio::task::spawn_blocking(|| {
+                                        notify_rust::Notification::new()
                                             .summary(&fl!("notification-in-progress"))
                                             .timeout(notify_rust::Timeout::Never)
                                             .show()
-                                        {
-                                            Ok(notification) => {
-                                                let _ = futures::executor::block_on(async {
-                                                    msg_tx
-                                                        .send(Message::Notification(Arc::new(
-                                                            std::sync::Mutex::new(notification),
-                                                        )))
-                                                        .await
-                                                });
-                                            }
-                                            Err(err) => {
-                                                log::warn!("failed to create notification: {err}");
-                                            }
-                                        }
+                                            .map_err(|err| err.to_string())
                                     })
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        log::warn!("failed to run the notification task: {err}");
-                                    });
+                                    .await;
+                                    let notification_opt = match shown {
+                                        Ok(Ok(notification)) => {
+                                            Some(Arc::new(std::sync::Mutex::new(notification)))
+                                        }
+                                        Ok(Err(err)) => {
+                                            log::warn!("failed to create notification: {err}");
+                                            None
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                "failed to run the notification task: {err}"
+                                            );
+                                            None
+                                        }
+                                    };
+                                    let _ =
+                                        msg_tx.send(Message::Notification(notification_opt)).await;
 
                                     std::future::pending().await
                                 },
@@ -8590,6 +8696,300 @@ mod tests {
             cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) => message,
             _ => panic!("the task must return an application message"),
         }
+    }
+
+    // Once nothing is pending the app is asked to exit, which it does only with its window closed,
+    // whether or not an in-progress notification exists; while an operation is pending it is not.
+    #[tokio::test]
+    async fn nothing_pending_asks_to_exit_without_a_notification() -> std::io::Result<()> {
+        use cosmic::iced::futures::StreamExt;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+
+        let task = app.update_notification();
+        assert!(matches!(task_result(task).await, super::Message::MaybeExit));
+
+        app.pending_operations.insert(
+            1,
+            (
+                delete_of(&["/d/a"]),
+                crate::operation::Controller::default(),
+            ),
+        );
+        let task = app.update_notification();
+        assert!(
+            cosmic::iced::runtime::task::into_stream(task).is_none_or(|mut stream| {
+                // No message is queued while an operation runs.
+                cosmic::iced::futures::executor::block_on(stream.next()).is_none()
+            })
+        );
+        Ok(())
+    }
+
+    /// Whether a request to exit starts the exit, flushing what is queued and then ending the app.
+    fn starts_exit(app: &mut super::App) -> bool {
+        use cosmic::Application;
+        cosmic::iced::runtime::task::into_stream(app.update(super::Message::MaybeExit)).is_some()
+    }
+
+    // The desktop has no window to close, so the end of its last operation never asks it to exit,
+    // as it asks the app whose window is closed.
+    #[tokio::test]
+    async fn the_desktop_is_not_asked_to_exit_when_its_operations_end() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.mode = super::Mode::Desktop;
+        // How the desktop applet's core is left with no main window.
+        app.core
+            .set_main_window_id(Some(cosmic::iced::window::Id::NONE));
+        assert!(cosmic::iced::runtime::task::into_stream(app.update_notification()).is_none());
+        Ok(())
+    }
+
+    // With its window closed, the app does not exit while its in-progress notification is still
+    // being shown, so that it can close it; once it is told the notification failed, it exits.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn the_exit_waits_for_the_notification_being_shown() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.pending_operations.insert(
+            1,
+            (
+                delete_of(&["/d/a"]),
+                crate::operation::Controller::default(),
+            ),
+        );
+        let _ = app.update(super::Message::WindowClose);
+        app.pending_operations.clear();
+        assert!(!starts_exit(&mut app));
+
+        let task = app.update(super::Message::Notification(None));
+        assert!(matches!(task_result(task).await, super::Message::MaybeExit));
+        assert!(starts_exit(&mut app));
+        Ok(())
+    }
+
+    // A request to exit ends the app only once its window is closed and no operation is pending.
+    #[tokio::test]
+    async fn exit_waits_for_a_closed_window_and_no_pending_operation() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        assert!(!starts_exit(&mut app));
+
+        app.core.set_main_window_id(None);
+        app.pending_operations.insert(
+            1,
+            (
+                delete_of(&["/d/a"]),
+                crate::operation::Controller::default(),
+            ),
+        );
+        assert!(!starts_exit(&mut app));
+        Ok(())
+    }
+
+    // Closing the window with no operation pending waits for no notification, so the app exits at
+    // once.
+    #[tokio::test]
+    async fn closing_the_window_with_nothing_pending_exits_at_once() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let _ = app.update(super::Message::WindowClose);
+        assert!(starts_exit(&mut app));
+        Ok(())
+    }
+
+    // An operation that started and ended while the exit ran does not end the app: the exit runs
+    // again, so that the notification of that operation is closed too.
+    #[tokio::test]
+    async fn an_operation_that_ran_during_the_exit_runs_the_exit_again() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.core.set_main_window_id(None);
+        assert!(starts_exit(&mut app));
+
+        // An operation starts and ends before the flush does.
+        let _ = app.operation(delete_of(&["/d/a"]));
+        app.pending_operations.clear();
+        #[cfg(feature = "notify")]
+        let _ = app.update(super::Message::Notification(None));
+
+        let task = app.update(super::Message::PersistenceFlushed);
+        assert!(cosmic::iced::runtime::task::into_stream(task).is_some());
+        assert!(app.exit_started.is_some(), "the exit did not run again");
+        Ok(())
+    }
+
+    // Once the exit has flushed with no operation started meanwhile, the app ends.
+    #[tokio::test]
+    #[should_panic(expected = "the app exited")]
+    async fn the_exit_ends_the_app_once_flushed() {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = test_app(&dir);
+        app.core.set_main_window_id(None);
+        assert!(starts_exit(&mut app));
+        let _ = app.update(super::Message::PersistenceFlushed);
+    }
+
+    // An exit under way is not started again, so that a second request cannot end the app before
+    // the first has closed the in-progress notification.
+    #[tokio::test]
+    async fn a_second_exit_request_waits_for_the_first() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.core.set_main_window_id(None);
+        assert!(starts_exit(&mut app));
+        assert!(!starts_exit(&mut app));
+        Ok(())
+    }
+
+    // An operation that starts while the exit flushes keeps the app running, and the end of that
+    // operation exits it.
+    #[tokio::test]
+    async fn an_operation_started_during_the_exit_exits_once_it_ends() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.core.set_main_window_id(None);
+        let flushed = task_result(app.update(super::Message::MaybeExit)).await;
+        assert!(matches!(flushed, super::Message::PersistenceFlushed));
+
+        app.pending_operations.insert(
+            1,
+            (
+                delete_of(&["/d/a"]),
+                crate::operation::Controller::default(),
+            ),
+        );
+        let _ = app.update(flushed);
+        app.pending_operations.clear();
+        assert!(starts_exit(&mut app));
+        Ok(())
+    }
+
+    // An operation run while the window is open shows no in-progress notification, so closing the
+    // window after it ended exits at once.
+    #[tokio::test]
+    async fn an_operation_run_with_the_window_open_asks_for_no_notification() -> std::io::Result<()>
+    {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let _ = app.operation(delete_of(&["/d/a"]));
+        app.pending_operations.clear();
+        let _ = app.update(super::Message::WindowClose);
+        assert!(starts_exit(&mut app));
+        Ok(())
+    }
+
+    // An operation that starts after the window closed shows the in-progress notification, and the
+    // app does not exit before it knows whether that notification was shown, so that it can close
+    // it.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn an_operation_started_after_the_window_closed_waits_for_its_notification()
+    -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.core.set_main_window_id(None);
+        let _ = app.operation(delete_of(&["/d/a"]));
+        app.pending_operations.clear();
+        assert!(!starts_exit(&mut app));
+
+        let task = app.update(super::Message::Notification(None));
+        assert!(matches!(task_result(task).await, super::Message::MaybeExit));
+        assert!(starts_exit(&mut app));
+        Ok(())
+    }
+
+    // The in-progress notification is asked for once after the window closes: an operation that
+    // starts after it was answered adds no second wait.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn the_notification_is_asked_for_once_after_the_window_closes() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.core.set_main_window_id(None);
+        let _ = app.operation(delete_of(&["/d/a"]));
+        let _ = app.update(super::Message::Notification(None));
+        let _ = app.operation(delete_of(&["/d/b"]));
+        app.pending_operations.clear();
+        assert!(starts_exit(&mut app));
+        Ok(())
+    }
+
+    /// How many subscriptions the app runs.
+    fn subscription_count(app: &super::App) -> usize {
+        use cosmic::Application;
+        cosmic::iced::runtime::futures::subscription::into_recipes(app.subscription()).len()
+    }
+
+    // While an operation runs with the window open, the app refreshes on a timer to show its
+    // progress.
+    #[tokio::test]
+    async fn a_running_operation_refreshes_the_open_window() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let idle = test_app(&dir);
+        let mut working = test_app(&dir);
+        working.pending_operations.insert(
+            1,
+            (
+                delete_of(&["/d/a"]),
+                crate::operation::Controller::default(),
+            ),
+        );
+        assert_eq!(subscription_count(&working), subscription_count(&idle) + 1);
+        Ok(())
+    }
+
+    // Once asked for after the window closed, the subscription that shows the in-progress
+    // notification runs until the app exits, also with nothing pending, so that it never shows a
+    // second notification that nothing waits for.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn the_notification_subscription_runs_on_once_asked_for() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut never_asked = test_app(&dir);
+        never_asked.core.set_main_window_id(None);
+        let mut asked = test_app(&dir);
+        asked.core.set_main_window_id(None);
+        let _ = asked.operation(delete_of(&["/d/a"]));
+        let _ = asked.update(super::Message::Notification(None));
+        asked.pending_operations.clear();
+        assert_eq!(
+            subscription_count(&asked),
+            subscription_count(&never_asked) + 1
+        );
+        Ok(())
+    }
+
+    // The desktop has no window to close, so its operations ask for no in-progress notification
+    // whose subscription would outlive them.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn the_desktop_asks_for_no_notification() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut idle = test_app(&dir);
+        idle.mode = super::Mode::Desktop;
+        idle.core
+            .set_main_window_id(Some(cosmic::iced::window::Id::NONE));
+        let mut worked = test_app(&dir);
+        worked.mode = super::Mode::Desktop;
+        worked
+            .core
+            .set_main_window_id(Some(cosmic::iced::window::Id::NONE));
+        let _ = worked.operation(delete_of(&["/d/a"]));
+        worked.pending_operations.clear();
+        assert_eq!(subscription_count(&worked), subscription_count(&idle));
+        Ok(())
     }
 
     fn trashed_from(original: &str, deleted_secs: u64) -> crate::trash::TrashItem {
