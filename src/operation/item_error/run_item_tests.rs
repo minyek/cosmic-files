@@ -514,3 +514,23 @@ fn retry_of_a_delete_never_deletes_permanently() {
         }]
     );
 }
+
+// Empty trash retries the items it skipped as a delete from the Trash, since it holds no list of
+// its own.
+#[test]
+fn retry_of_an_empty_trash_deletes_the_skipped_items_from_the_trash() {
+    let first = trash_item("/trash/files/a", "/home/a");
+    let second = trash_item("/trash/files/b", "/home/b");
+    let skipped = [
+        failure(ItemAction::DeleteFromTrash(second.clone()), "/home/b"),
+        failure(ItemAction::DeleteFromTrash(first.clone()), "/home/a"),
+    ];
+
+    assert_eq!(
+        retry_operations(&Operation::EmptyTrash, &skipped),
+        [Operation::DeleteTrash {
+            items: vec![second, first]
+        }]
+    );
+    assert!(retry_operations(&Operation::EmptyTrash, &[]).is_empty());
+}

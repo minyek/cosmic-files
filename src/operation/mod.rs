@@ -336,6 +336,41 @@ where
     .map_err(operation_error_from_join)?
 }
 
+/// Deletes each of `items` from the Trash `B` for good, with the handling of `perform_items`.
+async fn purge_trash_items<B: TrashExt + 'static>(
+    items: Vec<TrashItem>,
+    msg_tx: Arc<TokioMutex<Sender<Message>>>,
+    controller: Controller,
+) -> Result<OperationSelection, OperationError> {
+    perform_items(
+        items,
+        msg_tx,
+        controller,
+        |item| {
+            (
+                ItemAction::DeleteFromTrash(item.clone()),
+                item.original_path.clone(),
+            )
+        },
+        |item, _| B::purge(item),
+        |_| OperationSelection::default(),
+    )
+    .await
+}
+
+/// Deletes everything the Trash `B` holds, listed on a blocking thread; a Trash that cannot be
+/// listed fails the operation.
+async fn empty_trash<B: TrashExt + 'static>(
+    msg_tx: Arc<TokioMutex<Sender<Message>>>,
+    controller: Controller,
+) -> Result<OperationSelection, OperationError> {
+    let items = compio::runtime::spawn_blocking(B::list)
+        .await
+        .map_err(operation_error_from_join)?
+        .map_err(|e| OperationError::from_err(e, &controller))?;
+    purge_trash_items::<B>(items, msg_tx, controller).await
+}
+
 /// Removes the file, link or folder at `path` for good.
 fn remove_path(path: PathBuf) -> io::Result<()> {
     if path.is_symlink() || path.is_file() {
@@ -1239,70 +1274,9 @@ impl Operation {
                 .await
             }
             Self::DeleteTrash { items } => {
-                perform_items(
-                    items,
-                    msg_tx.clone(),
-                    controller.clone(),
-                    |item| {
-                        (
-                            ItemAction::DeleteFromTrash(item.clone()),
-                            item.original_path.clone(),
-                        )
-                    },
-                    |item, _| Trash::purge(item),
-                    |_| OperationSelection::default(),
-                )
-                .await
+                purge_trash_items::<Trash>(items, msg_tx.clone(), controller.clone()).await
             }
-            Self::EmptyTrash => {
-                let controller_clone = controller.clone();
-                compio::runtime::spawn_blocking(move || -> Result<(), OperationError> {
-                    let controller = controller_clone;
-                    let items =
-                        Trash::list().map_err(|e| OperationError::from_err(e, &controller))?;
-                    let count = items.len();
-                    let mut errors: Vec<String> = Vec::new();
-
-                    for (i, item) in items.into_iter().enumerate() {
-                        futures::executor::block_on(async {
-                            controller
-                                .check()
-                                .await
-                                .map_err(|s| OperationError::from_state(s, &controller))
-                        })?;
-
-                        if let Err(e) = Trash::purge(item) {
-                            errors.push(e);
-                        }
-
-                        controller.set_progress(i as f32 / count as f32);
-                    }
-
-                    // Report errors at the end
-                    if !errors.is_empty() {
-                        log::warn!("Failed to purge {} items:", errors.len());
-                        for e in &errors {
-                            log::warn!("  - {e}");
-                        }
-
-                        // Return an error to signal partial failure
-                        return Err(OperationError::from_err(
-                            format!(
-                                "Failed to delete {} of {} items. Check log for details.",
-                                errors.len(),
-                                count
-                            ),
-                            &controller,
-                        ));
-                    }
-
-                    Ok(())
-                })
-                .await
-                .map_err(operation_error_from_join)?
-                .map_err(|e| OperationError::from_err(e, &controller))?;
-                Ok(OperationSelection::default())
-            }
+            Self::EmptyTrash => empty_trash::<Trash>(msg_tx.clone(), controller.clone()).await,
             Self::Extract {
                 paths,
                 to,
@@ -1573,6 +1547,7 @@ mod tests {
     use cosmic::iced::futures::channel::mpsc;
     use cosmic::iced::futures::{StreamExt, future};
     use log::debug;
+    use regex::Regex;
     use tempfile::tempdir;
     use test_log::test;
     use tokio::sync;
@@ -1588,8 +1563,10 @@ mod tests {
         simple_fs,
     };
     use crate::app::{DialogPage, Message};
+    use crate::config::IconSizes;
     use crate::fl;
-    use crate::trash::{TrashItem, TrashItemSize};
+    use crate::item::{Item, SearchItem};
+    use crate::trash::{TrashExt, TrashItem, TrashItemSize};
 
     /// Simple wrapper around `[Operation::Copy]`
     pub async fn operation_copy(
@@ -3258,6 +3235,145 @@ mod tests {
         assert!(controller.is_cancelled());
         assert!(!controller.is_failed());
         Ok(())
+    }
+
+    /// A Trash of two items whose first cannot be deleted. It stands in for the gio Trash, the
+    /// user's own, which a test must never empty.
+    struct StuckTrash;
+
+    impl StuckTrash {
+        fn items() -> [TrashItem; 2] {
+            [("stuck", "/home/stuck"), ("gone", "/home/gone")].map(|(name, original)| {
+                TrashItem::for_test(
+                    Path::new("/trash/files").join(name),
+                    original.into(),
+                    TrashItemSize::Entries(0),
+                )
+            })
+        }
+    }
+
+    impl TrashExt for StuckTrash {
+        fn entries() -> usize {
+            Self::items().len()
+        }
+
+        fn list() -> Result<Vec<TrashItem>, String> {
+            Ok(Self::items().into())
+        }
+
+        fn purge(item: TrashItem) -> Result<(), String> {
+            if item.original_path == Path::new("/home/stuck") {
+                Err("permission denied".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn restore(_item: TrashItem) -> Result<(), String> {
+            unimplemented!()
+        }
+
+        fn trash<P: AsRef<Path>>(_path: P) -> Result<(), String> {
+            unimplemented!()
+        }
+
+        fn scan(_sizes: IconSizes) -> Vec<Item> {
+            unimplemented!()
+        }
+
+        fn scan_search<F: Fn(SearchItem) -> bool + Sync>(_callback: F, _regex: &Regex) {
+            unimplemented!()
+        }
+    }
+
+    /// Empties the Trash `B` under `controller`, answering every item error with `answer`.
+    async fn empty_trash_answering<B: TrashExt + 'static>(
+        controller: Controller,
+        answer: ErrorResolution,
+    ) -> Result<OperationSelection, OperationError> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let run = super::empty_trash::<B>(sync::Mutex::new(tx).into(), controller);
+        let answering = async move {
+            while let Some(msg) = rx.next().await {
+                if let Message::DialogPush(DialogPage::ItemError { tx, .. }, _) = msg {
+                    tx.send(answer)
+                        .await
+                        .expect("the operation waits for the item error answer");
+                }
+            }
+        };
+        future::join(run, answering).await.0
+    }
+
+    // Empty trash carries on past an item it cannot delete, ends listing that item with its
+    // error, and retries it as a delete from the Trash.
+    #[test(compio::test)]
+    async fn empty_trash_lists_the_item_it_could_not_delete_and_retries_it() {
+        let err = empty_trash_answering::<StuckTrash>(
+            Controller::default(),
+            ErrorResolution::Skip(false),
+        )
+        .await
+        .expect_err("the skipped item ends the empty trash listing it");
+
+        let OperationErrorType::Skipped { failures, .. } = &err.kind else {
+            panic!("empty trash did not list the item it skipped: {err:?}");
+        };
+        assert_eq!(
+            failures
+                .iter()
+                .map(|failure| (failure.path.clone(), failure.message.clone()))
+                .collect::<Vec<_>>(),
+            [(PathBuf::from("/home/stuck"), "permission denied".to_owned())]
+        );
+        // A gio Trash item equals only itself, so the retried item is told by its path.
+        let retried = item_error::retry_operations(&Operation::EmptyTrash, failures);
+        let [Operation::DeleteTrash { items }] = retried.as_slice() else {
+            panic!("empty trash did not retry its skipped item from the Trash: {retried:?}");
+        };
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.original_path.clone())
+                .collect::<Vec<_>>(),
+            [PathBuf::from("/home/stuck")]
+        );
+    }
+
+    // Cancel in the dialog ends an empty trash as cancelled, not failed.
+    #[test(compio::test)]
+    async fn cancelling_the_dialog_ends_an_empty_trash_cancelled() {
+        let controller = Controller::default();
+
+        let result =
+            empty_trash_answering::<StuckTrash>(controller.clone(), ErrorResolution::Cancel).await;
+
+        assert!(result.is_err());
+        assert!(controller.is_cancelled());
+        assert!(!controller.is_failed());
+    }
+
+    // A Trash that cannot be listed fails the empty trash with the listing's error. Only the
+    // fallback Trash, which cannot list, is safe to empty in a test: the gio Trash is the user's.
+    #[cfg(not(feature = "gvfs"))]
+    #[test(compio::test)]
+    async fn empty_trash_fails_when_the_trash_cannot_be_listed() {
+        let controller = Controller::default();
+
+        let err = perform_answering(
+            Operation::EmptyTrash,
+            controller.clone(),
+            Answers::skip_failed_items(),
+        )
+        .await
+        .expect_err("a Trash that cannot be listed fails the empty trash");
+
+        assert!(
+            matches!(err.kind, OperationErrorType::Generic(_)),
+            "{err:?}"
+        );
+        assert!(controller.is_failed());
     }
 
     #[test(compio::test)]

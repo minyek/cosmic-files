@@ -333,7 +333,8 @@ pub fn retry_operations(operation: &Operation, failures: &[ItemFailure]) -> Vec<
                 paths: paths.into(),
             })
         }
-        Operation::DeleteTrash { .. } => {
+        // Empty trash holds no items; what it skipped is deleted from the Trash again.
+        Operation::DeleteTrash { .. } | Operation::EmptyTrash => {
             retry_trash_items(failures, |items| Operation::DeleteTrash { items })
         }
         Operation::Restore { .. } => {
