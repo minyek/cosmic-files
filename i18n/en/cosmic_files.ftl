@@ -307,6 +307,48 @@ restored = Restored {$items} {$items ->
         [one] item
         *[other] items
     } from {trash}
+failed-compress = Couldn't compress {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
+failed-copy = Couldn't copy {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
+failed-move = Couldn't move {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
+failed-delete-trash = Couldn't delete {$items} {$items ->
+        [one] item
+        *[other] items
+    } from {trash}
+failed-empty-trash = Couldn't empty {trash}
+failed-extract = Couldn't extract {$items} {$items ->
+        [one] item
+        *[other] items
+    } from "{$from}" to "{$to}"
+failed-create = Couldn't create "{$name}" in "{$parent}"
+failed-permanently-delete = Couldn't permanently delete {$items} {$items ->
+        [one] item
+        *[other] items
+    }
+failed-remove-from-recents = Couldn't remove {$items} {$items ->
+        [one] item
+        *[other] items
+    } from {recents}
+failed-rename = Couldn't rename "{$from}" to "{$to}"
+failed-restore = Couldn't restore {$items} {$items ->
+        [one] item
+        *[other] items
+    } from {trash}
+failed-set-executable-and-launch = Couldn't set "{$name}" as executable and launch it
+failed-set-permissions = Couldn't set permissions for "{$name}" to {$mode}
+failed-operations-title = Failed {$operations ->
+        [one] operation
+        *[other] operations
+    }
+retry-failed = Retry
 unknown-folder = unknown folder
 
 ## Open with

@@ -150,8 +150,7 @@ fn failed_operation_text<C, E: fmt::Display>(
     id: u64,
 ) -> Option<String> {
     let (operation, _, err) = failed_operations.get(&id)?;
-    //TODO: nice description of error
-    Some(format!("{operation:#?}\n{err}"))
+    Some(format!("{}\n{err}", operation.failed_text()))
 }
 
 /// The same text for several failed operations, skipping any that have left the history.
@@ -180,15 +179,49 @@ fn failed_operations_title<C>(
     failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
     ids: &[u64],
 ) -> String {
+    if failed_operations_all_skipped(failed_operations, ids) {
+        fl!("items-skipped-title")
+    } else {
+        let operations = ids
+            .iter()
+            .filter(|id| failed_operations.contains_key(id))
+            .count();
+        fl!("failed-operations-title", operations = operations)
+    }
+}
+
+/// Whether every listed operation still in the history skipped items rather than failing outright,
+/// and at least one is.
+fn failed_operations_all_skipped<C>(
+    failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
+    ids: &[u64],
+) -> bool {
     let mut listed = ids
         .iter()
         .filter_map(|id| failed_operations.get(id))
         .peekable();
-    if listed.peek().is_some() && listed.all(|(_, _, err)| skipped_items(err).is_some()) {
-        fl!("items-skipped-title")
-    } else {
-        "Failed operations".to_string()
-    }
+    listed.peek().is_some() && listed.all(|(_, _, err)| skipped_items(err).is_some())
+}
+
+/// The operations that run again what the listed failed operations did not finish: an operation
+/// that failed outright runs as it was, one that skipped items runs those items again, and one
+/// that was cancelled, needs a password or has left the history adds none.
+pub(crate) fn retry_failed<C>(
+    failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
+    ids: &[u64],
+) -> Vec<Operation> {
+    ids.iter()
+        .filter_map(|id| failed_operations.get(id))
+        .flat_map(|(operation, _, err)| match &err.kind {
+            OperationErrorType::Generic(_) => vec![operation.clone()],
+            OperationErrorType::Skipped { failures, .. } => {
+                item_error::retry_operations(operation, failures)
+            }
+            OperationErrorType::PasswordRequired | OperationErrorType::Cancelled { .. } => {
+                Vec::new()
+            }
+        })
+        .collect()
 }
 
 /// A delete to the Trash as it finished: only what went to the Trash, which the toast counts and
@@ -226,22 +259,6 @@ fn item_error_title(action: &ItemAction, filename: &str) -> String {
         }
         ItemAction::Restore(_) => fl!("item-error-restore-title", filename = filename),
     }
-}
-
-/// The operations that run again the items the listed failed operations skipped; an
-/// operation that failed outright, or has left the history, adds none.
-pub(crate) fn retry_skipped<C>(
-    failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
-    ids: &[u64],
-) -> Vec<Operation> {
-    ids.iter()
-        .filter_map(|id| failed_operations.get(id))
-        .flat_map(|(operation, _, err)| {
-            skipped_items(err).map_or_else(Vec::new, |failures| {
-                item_error::retry_operations(operation, failures)
-            })
-        })
-        .collect()
 }
 
 /// What a batch of watcher events did to a tab's listing.
@@ -838,7 +855,6 @@ pub enum DialogPage {
         password: Option<String>,
     },
     EmptyTrash,
-    FailedOperation(u64),
     FailedOperations(Vec<u64>),
     ExtractPassword {
         id: u64,
@@ -3713,11 +3729,8 @@ impl Application for App {
                         DialogPage::EmptyTrash => {
                             tasks.push(self.operation(Operation::EmptyTrash));
                         }
-                        DialogPage::FailedOperation(id) => {
-                            log::warn!("TODO: retry operation {id}");
-                        }
                         DialogPage::FailedOperations(ids) => {
-                            for operation in retry_skipped(&self.failed_operations, &ids) {
+                            for operation in retry_failed(&self.failed_operations, &ids) {
                                 tasks.push(self.operation(operation));
                             }
                         }
@@ -6432,22 +6445,6 @@ impl Application for App {
                 .secondary_action(
                     widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                 ),
-            DialogPage::FailedOperation(id) => {
-                //TODO: try next dialog page (making sure index is used by Dialog messages)?
-                let error_text = failed_operation_text(&self.failed_operations, *id)?;
-                widget::dialog()
-                    .title("Failed operation")
-                    .body(error_text.clone())
-                    .icon(icon::from_name("dialog-error").size(64))
-                    //TODO: retry action
-                    .primary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("copy-to-clipboard"))
-                            .on_press(Message::CopyText(error_text)),
-                    )
-            }
             DialogPage::FailedOperations(ids) => {
                 let error_text = failed_operations_text(&self.failed_operations, ids);
                 let dialog = widget::dialog()
@@ -6458,18 +6455,20 @@ impl Application for App {
                         widget::button::standard(fl!("copy-to-clipboard"))
                             .on_press(Message::CopyText(error_text)),
                     );
-                let can_retry_skipped = !retry_skipped(&self.failed_operations, ids).is_empty();
-                if can_retry_skipped {
+                if !retry_failed(&self.failed_operations, ids).is_empty() {
+                    let label = if failed_operations_all_skipped(&self.failed_operations, ids) {
+                        fl!("retry-skipped")
+                    } else {
+                        fl!("retry-failed")
+                    };
                     dialog
                         .primary_action(
-                            widget::button::suggested(fl!("retry-skipped"))
-                                .on_press(Message::DialogComplete),
+                            widget::button::suggested(label).on_press(Message::DialogComplete),
                         )
                         .tertiary_action(
                             widget::button::text(fl!("cancel")).on_press(Message::DialogCancel),
                         )
                 } else {
-                    //TODO: retry action
                     dialog.primary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                     )
@@ -8175,7 +8174,7 @@ mod tests {
     use super::{
         ListingChange, MAX_OPERATION_HISTORY, Mime, OpenTargets, Operation, PauseAllAction,
         cap_operation_history, classify_events, failed_operation_text, failed_operations_text,
-        failed_operations_title, pause_all_action, retry_extract_with_password, retry_skipped,
+        failed_operations_title, pause_all_action, retry_extract_with_password, retry_failed,
     };
     use crate::fl;
     use crate::operation::item_error::{ErrorResolution, ItemAction, ItemFailure};
@@ -8406,9 +8405,15 @@ mod tests {
 
         let text = failed_operation_text(&failed, 7).expect("text for a failure still in history");
 
-        assert!(text.contains("Delete"));
-        assert!(text.contains("doc.txt"));
-        assert!(text.ends_with("Permission denied"));
+        let operation = &failed[&7].0;
+        assert_eq!(
+            text,
+            format!("{}\nPermission denied", operation.failed_text())
+        );
+        assert!(
+            !text.contains("Delete {"),
+            "the body reads as plain words: {text}"
+        );
     }
 
     #[test]
@@ -8577,6 +8582,133 @@ mod tests {
         }
     }
 
+    // An operation that failed outright runs again as it was; one that skipped items runs those
+    // items again; one that was cancelled or needs a password, or has left the history, adds none.
+    #[test]
+    fn retry_failed_runs_each_failure_the_way_it_can_be_run_again() {
+        let generic = |text: &str| OperationError {
+            kind: OperationErrorType::Generic(text.to_string()),
+        };
+        let delete = Operation::Delete {
+            paths: vec![PathBuf::from("/home/a")],
+        };
+        let failed = BTreeMap::from([
+            (1, (delete.clone(), (), generic("Permission denied"))),
+            (
+                2,
+                (
+                    copy(&["/src/a.txt", "/src/b.txt"], "/dst"),
+                    (),
+                    skipped(&[("/src/b.txt", "/dst/b.txt")]),
+                ),
+            ),
+            (
+                3,
+                (
+                    delete.clone(),
+                    (),
+                    OperationError {
+                        kind: OperationErrorType::PasswordRequired,
+                    },
+                ),
+            ),
+            (
+                4,
+                (
+                    delete.clone(),
+                    (),
+                    OperationError {
+                        kind: OperationErrorType::Cancelled {
+                            selection: OperationSelection::default(),
+                        },
+                    },
+                ),
+            ),
+        ]);
+
+        assert_eq!(super::retry_failed(&failed, &[1]), [delete]);
+        assert_eq!(
+            super::retry_failed(&failed, &[2]),
+            [copy(&["/src/b.txt"], "/dst")]
+        );
+        assert!(super::retry_failed(&failed, &[3, 4, 5]).is_empty());
+    }
+
+    // Every operation names itself in plain words, with what it was doing to which items. All
+    // are given the same items, so two that share a message read alike; a new file reads as a
+    // new folder does, so only the folder is listed.
+    #[test]
+    fn a_failed_operation_is_named_in_plain_words() {
+        let item = crate::trash::TrashItem::for_test(
+            PathBuf::from("/trash/files/doc"),
+            PathBuf::from("/home/doc"),
+            crate::trash::TrashItemSize::Entries(0),
+        );
+        let path = || PathBuf::from("/home/docs/report.txt");
+        let to = || PathBuf::from("/dst");
+        let operations = [
+            Operation::Copy {
+                paths: vec![path()],
+                to: to(),
+            },
+            Operation::Compress {
+                paths: vec![path()],
+                to: to(),
+                archive_type: super::ArchiveType::Zip,
+                password: None,
+            },
+            Operation::Delete {
+                paths: vec![path()],
+            },
+            Operation::DeleteTrash {
+                items: vec![item.clone()],
+            },
+            Operation::EmptyTrash,
+            Operation::Extract {
+                paths: Box::new([path()]),
+                to: to(),
+                password: None,
+            },
+            Operation::Move {
+                paths: vec![path()],
+                to: to(),
+                cross_device_copy: false,
+            },
+            Operation::NewFolder { path: path() },
+            Operation::PermanentlyDelete {
+                paths: vec![path()].into(),
+            },
+            Operation::RemoveFromRecents {
+                paths: vec![path()].into(),
+            },
+            Operation::Rename {
+                from: path(),
+                to: PathBuf::from("/home/docs/other.txt"),
+            },
+            Operation::Restore { items: vec![item] },
+            Operation::SetExecutableAndLaunch { path: path() },
+            Operation::SetPermissions {
+                path: path(),
+                mode: 0o644,
+            },
+        ];
+
+        let mut texts = Vec::new();
+        for operation in &operations {
+            let text = operation.failed_text();
+            assert!(!text.is_empty() && !text.contains('{') && !text.contains("Operation"));
+            texts.push(text);
+        }
+        texts.sort();
+        texts.dedup();
+        assert_eq!(texts.len(), operations.len(), "two operations read alike");
+        let copy_text = operations[0].failed_text();
+        assert!(
+            copy_text.contains("docs") && copy_text.contains("dst"),
+            "a copy names the folder it copied from and the one it copied to: {copy_text}"
+        );
+    }
+
     // A delete's toast counts and undoes only what went to the Trash, and a delete whose items
     // were all deleted for good is a permanent delete.
     #[test]
@@ -8711,7 +8843,7 @@ mod tests {
         )]);
 
         assert_eq!(
-            retry_skipped(&failed, &[7]),
+            retry_failed(&failed, &[7]),
             [
                 copy(&["/src/photos/a.jpg", "/src/photos/b.jpg"], "/dst/photos"),
                 copy(&["/src/notes.txt"], "/dst"),
@@ -8739,7 +8871,7 @@ mod tests {
         )]);
 
         assert_eq!(
-            retry_skipped(&failed, &[7]),
+            retry_failed(&failed, &[7]),
             [Operation::Move {
                 paths: ["/src/ab", "/src/c"].map(PathBuf::from).into(),
                 to: PathBuf::from("/dst"),
@@ -8766,7 +8898,7 @@ mod tests {
         )]);
 
         assert_eq!(
-            retry_skipped(&failed, &[7]),
+            retry_failed(&failed, &[7]),
             [
                 Operation::Move {
                     paths: vec![PathBuf::from("/src/c")],
@@ -8819,43 +8951,14 @@ mod tests {
         ]);
 
         assert_eq!(
-            retry_skipped(&failed, &[7]),
+            retry_failed(&failed, &[7]),
             [Operation::Move {
                 paths: vec![PathBuf::from("/src/c")],
                 to: PathBuf::from("/dst"),
                 cross_device_copy: true,
             }]
         );
-        assert_eq!(retry_skipped(&failed, &[8]), []);
-    }
-
-    // Of several failed operations, only those that skipped items are retried; one that failed
-    // outright or has left the history adds nothing.
-    #[test]
-    fn retry_skipped_retries_only_operations_that_skipped_items() {
-        let failed = BTreeMap::from([
-            (
-                6,
-                (
-                    copy(&["/src/a.txt"], "/dst"),
-                    (),
-                    OperationError::from_msg("No space left on device"),
-                ),
-            ),
-            (
-                7,
-                (
-                    copy(&["/src/b.txt"], "/dst"),
-                    (),
-                    skipped(&[("/src/b.txt", "/dst/b.txt")]),
-                ),
-            ),
-        ]);
-
-        assert_eq!(
-            retry_skipped(&failed, &[5, 6, 7]),
-            [copy(&["/src/b.txt"], "/dst")]
-        );
+        assert_eq!(retry_failed(&failed, &[8]), []);
     }
 
     // The failed-operations dialog says items were skipped only when every operation it lists
@@ -8885,6 +8988,28 @@ mod tests {
         assert_eq!(skipped_title, crate::fl!("items-skipped-title"));
         assert_ne!(failed_operations_title(&failed, &[6, 7]), skipped_title);
         assert_ne!(failed_operations_title(&failed, &[6]), skipped_title);
+    }
+
+    // The failed-operations title counts the operations it lists that are still in the history.
+    #[test]
+    fn the_failed_operations_title_counts_the_operations_it_lists() {
+        let failure = |path: &str| {
+            (
+                copy(&[path], "/dst"),
+                (),
+                OperationError::from_msg("No space left on device"),
+            )
+        };
+        let failed = BTreeMap::from([(6, failure("/src/a.txt")), (7, failure("/src/b.txt"))]);
+
+        assert_eq!(
+            failed_operations_title(&failed, &[6, 5]),
+            failed_operations_title(&failed, &[7])
+        );
+        assert_ne!(
+            failed_operations_title(&failed, &[6]),
+            failed_operations_title(&failed, &[6, 7])
+        );
     }
 
     // A move that skipped items points the favorites of each source it removed at its new place,
@@ -9105,6 +9230,38 @@ mod tests {
             .map(|(operation, _)| operation.clone())
             .collect();
         assert_eq!(queued, [copy(&["/src/a.txt"], "/dst")]);
+        Ok(())
+    }
+
+    // Retry in the failed-operations dialog runs an operation that failed outright again as it
+    // was.
+    #[tokio::test]
+    async fn retry_in_the_dialog_runs_a_failed_operation_again() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let id = 7;
+        app.failed_operations.insert(
+            id,
+            (
+                copy(&["/src/a.txt", "/src/b.txt"], "/dst"),
+                Controller::default(),
+                OperationError::from_msg("No space left on device"),
+            ),
+        );
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::FailedOperations(vec![id]),
+            None,
+        ));
+
+        let _ = app.update(super::Message::DialogComplete);
+
+        let queued: Vec<Operation> = app
+            .pending_operations
+            .values()
+            .map(|(operation, _)| operation.clone())
+            .collect();
+        assert_eq!(queued, [copy(&["/src/a.txt", "/src/b.txt"], "/dst")]);
         Ok(())
     }
 

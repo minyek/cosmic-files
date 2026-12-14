@@ -944,6 +944,71 @@ impl Operation {
         }
     }
 
+    /// The operation as a failure names it, in plain words.
+    pub fn failed_text(&self) -> String {
+        match self {
+            Self::Compress { paths, to, .. } => fl!(
+                "failed-compress",
+                items = paths.len(),
+                from = paths_parent_name(paths),
+                to = file_name(to)
+            ),
+            Self::Copy { paths, to } => fl!(
+                "failed-copy",
+                items = paths.len(),
+                from = paths_parent_name(paths),
+                to = file_name(to)
+            ),
+            Self::Delete { paths } => fl!(
+                "failed-move",
+                items = paths.len(),
+                from = paths_parent_name(paths),
+                to = fl!("trash")
+            ),
+            Self::DeleteTrash { items } => fl!("failed-delete-trash", items = items.len()),
+            Self::EmptyTrash => fl!("failed-empty-trash"),
+            Self::Extract {
+                paths,
+                to,
+                password: _,
+            } => fl!(
+                "failed-extract",
+                items = paths.len(),
+                from = paths_parent_name(paths),
+                to = file_name(to)
+            ),
+            Self::Move { paths, to, .. } => fl!(
+                "failed-move",
+                items = paths.len(),
+                from = paths_parent_name(paths),
+                to = file_name(to)
+            ),
+            Self::NewFile { path } | Self::NewFolder { path } => fl!(
+                "failed-create",
+                name = file_name(path),
+                parent = parent_name(path)
+            ),
+            Self::PermanentlyDelete { paths } => {
+                fl!("failed-permanently-delete", items = paths.len())
+            }
+            Self::RemoveFromRecents { paths } => {
+                fl!("failed-remove-from-recents", items = paths.len())
+            }
+            Self::Rename { from, to } => {
+                fl!("failed-rename", from = file_name(from), to = file_name(to))
+            }
+            Self::Restore { items } => fl!("failed-restore", items = items.len()),
+            Self::SetExecutableAndLaunch { path } => {
+                fl!("failed-set-executable-and-launch", name = file_name(path))
+            }
+            Self::SetPermissions { path, mode } => fl!(
+                "failed-set-permissions",
+                name = file_name(path),
+                mode = format!("{:#03o}", mode)
+            ),
+        }
+    }
+
     pub fn completed_text(&self) -> String {
         match self {
             Self::Compress { paths, to, .. } => fl!(
