@@ -120,6 +120,31 @@ async fn rename_noreplace(from: PathBuf, to: PathBuf) -> io::Result<()> {
     }
 }
 
+/// Renames `from` to `to` so that nothing already at `to` is replaced, also when it appeared
+/// after the caller looked: a refusal because `to` is taken is an error, so the caller moves the
+/// item by the path that asks. On a filesystem that cannot refuse to replace, it renames plainly,
+/// since moving item by item there would walk a folder entry by entry.
+async fn rename_noreplace_where_supported(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_noreplace(from.to_path_buf(), to.to_path_buf()).await {
+        Err(err) if rename_noreplace_unsupported(&err) => compio::fs::rename(from, to).await,
+        result => result,
+    }
+}
+
+/// Whether renameat2 refused the no-replace flag rather than the rename: NFS, 9p, CephFS and FUSE
+/// without RENAME2 report EINVAL, kernels before 3.15 ENOSYS, some FUSE servers EOPNOTSUPP, and
+/// other systems Unsupported.
+fn rename_noreplace_unsupported(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+    ) {
+        return true;
+    }
+    err.kind() == io::ErrorKind::Unsupported
+}
+
 async fn handle_replace(
     msg_tx: Arc<TokioMutex<Sender<Message>>>,
     file_from: PathBuf,
@@ -266,16 +291,18 @@ async fn copy_or_move(
         // The sources renamed whole, and the pairs left to move item by item.
         let (renamed, from_to_pairs): (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>) =
             if matches!(method, Method::Move { .. }) {
-                from_to_pairs_iter
-                    .map(|(from, to)| async move {
+                // One rename at a time, so that each check sees the names earlier renames took.
+                stream::iter(from_to_pairs_iter)
+                    .then(|(from, to)| async move {
                         //TODO: show replace dialog here?
-                        // A rename replaces whatever holds the name, so the item is moved by the
-                        // path that asks.
+                        // A taken name goes to the path that asks without a rename, which would
+                        // replace it where the filesystem cannot refuse, and would report a path
+                        // moved onto itself as renamed.
                         if name_is_taken(&to) {
                             return ControlFlow::Continue((from, to));
                         }
 
-                        match compio::fs::rename(&from, &to).await {
+                        match rename_noreplace_where_supported(&from, &to).await {
                             Ok(()) => {
                                 log::info!("renamed {} to {}", from.display(), to.display());
                                 ControlFlow::Break(from)
@@ -291,7 +318,6 @@ async fn copy_or_move(
                             }
                         }
                     })
-                    .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>()
                     .fold(
                         (Vec::new(), Vec::new()),
                         |(mut renamed, mut pairs), pair| async move {
@@ -1444,7 +1470,8 @@ mod tests {
     use super::item_error::{self, ErrorResolution};
     use super::{
         Controller, JoinError, Operation, OperationError, OperationErrorType, OperationSelection,
-        ReplaceResult, operation_error_from_join,
+        ReplaceResult, operation_error_from_join, rename_noreplace_unsupported,
+        rename_noreplace_where_supported,
     };
     use crate::app::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, empty_fs, filter_dirs, filter_files,
@@ -1711,6 +1738,165 @@ mod tests {
         result.expect("the copy replaces the link");
         assert_eq!(prompts.get(), 1);
         assert_eq!(fs::read(dst.join("src.txt"))?, b"source");
+        Ok(())
+    }
+
+    // A rename of a move never replaces what holds the name, also when the check that the name
+    // was free is out of date: the entry appeared after it.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_whole_rename_refuses_a_name_that_is_taken() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (from, to) = (root.path().join("from"), root.path().join("to"));
+        fs::write(&from, b"new")?;
+        fs::write(&to, b"old")?;
+
+        let err = rename_noreplace_where_supported(&from, &to)
+            .await
+            .expect_err("the rename must not replace the file");
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to)?, b"old");
+        assert_eq!(fs::read(&from)?, b"new");
+        Ok(())
+    }
+
+    // The same holds for a folder that appeared at the name, even an empty one.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_whole_rename_refuses_a_name_taken_by_an_empty_folder() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (from, to) = (root.path().join("from"), root.path().join("to"));
+        fs::create_dir(&from)?;
+        fs::create_dir(&to)?;
+
+        let err = rename_noreplace_where_supported(&from, &to)
+            .await
+            .expect_err("the rename must not replace the folder");
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(from.is_dir() && to.is_dir());
+        Ok(())
+    }
+
+    // A rename onto a free name still renames.
+    #[test(compio::test)]
+    async fn a_whole_rename_onto_a_free_name_renames() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (from, to) = (root.path().join("from"), root.path().join("to"));
+        fs::write(&from, b"data")?;
+
+        rename_noreplace_where_supported(&from, &to).await?;
+
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to)?, b"data");
+        Ok(())
+    }
+
+    // A move whose rename finds the name taken moves the item by the path that asks, also when
+    // the check found the name free: a FIFO, which only a whole rename moves, is asked about.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_move_whose_rename_finds_the_name_taken_moves_item_by_item() -> io::Result<()> {
+        if let Some(dir) = super::test_faults::child_directory() {
+            super::test_faults::assert_rename_fault();
+            let (src, dst) = (dir.join("src"), dir.join("dst"));
+            let moving = Operation::Move {
+                paths: vec![src.clone()],
+                to: dst.clone(),
+                cross_device_copy: false,
+            };
+            let err =
+                perform_answering(moving, Controller::default(), Answers::skip_failed_items())
+                    .await
+                    .expect_err("the move asks about the FIFO and lists it as skipped");
+            assert_eq!(skipped_paths(&err), [src.join("pipe")]);
+            assert_eq!(fs::read(dst.join("src/good.txt"))?, b"good");
+            return Ok(());
+        }
+
+        let (root, _src, _dst) = source_with_a_fifo()?;
+        super::test_faults::run_child(
+            "a_move_whose_rename_finds_the_name_taken_moves_item_by_item",
+            root.path(),
+            super::test_faults::Fault::RenameError(libc::EEXIST),
+        )
+    }
+
+    // On a filesystem that cannot refuse to replace, the rename of a move still renames the item
+    // whole when its name is free.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_whole_rename_where_noreplace_is_unsupported_renames() -> io::Result<()> {
+        if let Some(dir) = super::test_faults::child_directory() {
+            super::test_faults::assert_rename_fault();
+            return rename_noreplace_where_supported(&dir.join("from"), &dir.join("to")).await;
+        }
+
+        for errno in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+            let root = empty_fs()?;
+            let (from, to) = (root.path().join("from"), root.path().join("to"));
+            fs::write(&from, b"data")?;
+            super::test_faults::run_child(
+                "a_whole_rename_where_noreplace_is_unsupported_renames",
+                root.path(),
+                super::test_faults::Fault::RenameError(errno),
+            )?;
+            assert!(!from.exists());
+            assert_eq!(fs::read(&to)?, b"data");
+        }
+        Ok(())
+    }
+
+    // Off Linux, renaming without replacing reports Unsupported, which must count as a filesystem
+    // that cannot refuse to replace, so that the rename falls back to a plain one.
+    #[test]
+    fn an_unsupported_error_counts_as_noreplace_unsupported() {
+        assert!(rename_noreplace_unsupported(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+    }
+
+    // Two items with one name moved into one folder where the filesystem cannot refuse to
+    // replace: the first takes the name after the second's check found it free, and the second
+    // asks before replacing it.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_move_of_two_items_with_one_name_asks_before_replacing_the_first() -> io::Result<()> {
+        if let Some(dir) = super::test_faults::child_directory() {
+            super::test_faults::assert_rename_fault();
+            let prompts = std::cell::Cell::new(0);
+            let moving = Operation::Move {
+                paths: vec![dir.join("a/notes.txt"), dir.join("b/notes.txt")],
+                to: dir.join("dst"),
+                cross_device_copy: false,
+            };
+            let answers = Answers {
+                replace: ReplaceResult::Skip(false),
+                ..Answers::skip_failed_items()
+            };
+            perform_answering_after(moving, Controller::default(), answers, || {
+                prompts.set(prompts.get() + 1);
+            })
+            .await
+            .expect("skipping the replace ends the move without an error");
+            assert_eq!(prompts.get(), 1);
+            return Ok(());
+        }
+
+        let root = empty_fs()?;
+        for name in ["a", "b", "dst"] {
+            fs::create_dir(root.path().join(name))?;
+        }
+        fs::write(root.path().join("a/notes.txt"), b"a")?;
+        fs::write(root.path().join("b/notes.txt"), b"b")?;
+        super::test_faults::run_child(
+            "a_move_of_two_items_with_one_name_asks_before_replacing_the_first",
+            root.path(),
+            super::test_faults::Fault::RenameError(libc::EINVAL),
+        )?;
+        assert_eq!(fs::read(root.path().join("dst/notes.txt"))?, b"a");
+        assert_eq!(fs::read(root.path().join("b/notes.txt"))?, b"b");
         Ok(())
     }
 

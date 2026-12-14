@@ -72,6 +72,11 @@ pub(super) fn run_child(test_name: &str, directory: &Path, fault: Fault) -> io::
 
 #[cfg(target_os = "linux")]
 unsafe fn install_rename_fault(errno: i32) -> io::Result<()> {
+    // The low word of renameat2's flags argument, which holds RENAME_NOREPLACE.
+    const FLAGS_LOW_WORD: usize = std::mem::offset_of!(libc::seccomp_data, args)
+        + 4 * size_of::<u64>()
+        + if cfg!(target_endian = "big") { 4 } else { 0 };
+    // Only a rename that refuses to replace fails: a plain rename still works.
     let filters = [
         libc::sock_filter {
             code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
@@ -82,8 +87,20 @@ unsafe fn install_rename_fault(errno: i32) -> io::Result<()> {
         libc::sock_filter {
             code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
             jt: 0,
-            jf: 1,
+            jf: 3,
             k: libc::SYS_renameat2 as u32,
+        },
+        libc::sock_filter {
+            code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+            jt: 0,
+            jf: 0,
+            k: FLAGS_LOW_WORD as u32,
+        },
+        libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 1,
+            k: libc::RENAME_NOREPLACE,
         },
         libc::sock_filter {
             code: (libc::BPF_RET | libc::BPF_K) as u16,
