@@ -139,6 +139,26 @@ async fn close_notification(notification: Arc<std::sync::Mutex<notify_rust::Noti
     .unwrap();
 }
 
+/// Shows a notification that operations failed, for a user who closed the window and so cannot see
+/// the dialog that says it.
+#[cfg(feature = "notify")]
+async fn notify_failure(summary: String, body: String) {
+    let shown = tokio::task::spawn_blocking(move || {
+        notify_rust::Notification::new()
+            .summary(&summary)
+            .body(&body)
+            .show()
+            .map(drop)
+            .map_err(|err| err.to_string())
+    })
+    .await;
+    match shown {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => log::warn!("failed to show the failure notification: {err}"),
+        Err(err) => log::warn!("failed to run the failure notification task: {err}"),
+    }
+}
+
 /// Ends the process once the app may exit. Under test it panics instead, so that a test can tell
 /// that the app exited, and an exit that a test does not expect fails it instead of ending the
 /// whole test run with success.
@@ -720,6 +740,9 @@ pub enum Message {
     Key(window::Id, Modifiers, Key, Physical, Option<SmolStr>),
     LaunchUrl(String),
     MaybeExit,
+    /// A failure notification was sent, or could not be.
+    #[cfg(feature = "notify")]
+    FailureNotified,
     PersistenceFlushed,
     MimeAppCacheLoaded(widget::Id, MimeAppCache),
     ModifiersChanged(window::Id, Modifiers),
@@ -1153,6 +1176,10 @@ pub struct App {
     notification_opt: Option<Arc<std::sync::Mutex<notify_rust::NotificationHandle>>>,
     #[cfg(feature = "notify")]
     notification_requested: bool,
+    /// Failure notifications shown while the window is closed that have not been sent yet, which
+    /// the exit waits for.
+    #[cfg(feature = "notify")]
+    failure_notices_pending: usize,
     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
     overlap: FxHashMap<String, (window::Id, Rectangle)>,
     pending_operation_id: u64,
@@ -2025,6 +2052,17 @@ impl App {
             }
         }
         if !failed.is_empty() {
+            // With the window closed no dialog is seen, so a notification says what failed.
+            #[cfg(feature = "notify")]
+            if matches!(self.mode, Mode::App) && self.core.main_window_id().is_none() {
+                self.failure_notices_pending += 1;
+                let summary = failed_operations_title(&self.failed_operations, &failed);
+                let body = failed_operations_text(&self.failed_operations, &failed);
+                tasks.push(Task::future(async move {
+                    notify_failure(summary, body).await;
+                    cosmic::action::app(Message::FailureNotified)
+                }));
+            }
             tasks.push(
                 self.dialog_pages
                     .push_back(DialogPage::FailedOperations(failed)),
@@ -2642,6 +2680,18 @@ impl App {
         }
     }
 
+    /// Whether a failure notification is still being sent, which the exit waits for.
+    fn failure_notices_pending(&self) -> bool {
+        #[cfg(feature = "notify")]
+        {
+            self.failure_notices_pending > 0
+        }
+        #[cfg(not(feature = "notify"))]
+        {
+            false
+        }
+    }
+
     /// Whether the in-progress notification asked for while the window is closed is still being
     /// shown, so that the app has neither its handle nor its failure yet.
     fn notification_awaited(&self) -> bool {
@@ -2661,6 +2711,7 @@ impl App {
         self.core.main_window_id().is_none()
             && self.pending_operations.is_empty()
             && !self.notification_awaited()
+            && !self.failure_notices_pending()
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -3282,6 +3333,8 @@ impl Application for App {
             notification_opt: None,
             #[cfg(feature = "notify")]
             notification_requested: false,
+            #[cfg(feature = "notify")]
+            failure_notices_pending: 0,
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             overlap: FxHashMap::default(),
             pending_operation_id: 0,
@@ -4179,6 +4232,11 @@ impl Application for App {
                         cosmic::action::app(Message::PersistenceFlushed)
                     });
                 }
+            }
+            #[cfg(feature = "notify")]
+            Message::FailureNotified => {
+                self.failure_notices_pending = self.failure_notices_pending.saturating_sub(1);
+                return self.update(Message::MaybeExit);
             }
             Message::PersistenceFlushed => {
                 // An operation that started while the exit ran keeps the app, and its end asks to
@@ -9115,6 +9173,78 @@ mod tests {
                 "not one Undo toast after closer {closer} closed the dialog"
             );
         }
+        Ok(())
+    }
+
+    /// Fails the delete `id` outright, under `controller`.
+    #[cfg(feature = "notify")]
+    fn fail_delete(app: &mut super::App, id: u64, controller: Controller) {
+        use cosmic::Application;
+        app.pending_operations
+            .insert(id, (delete_of(&["/d/a"]), controller));
+        let _ = app.update(super::Message::PendingError(
+            id,
+            OperationError {
+                kind: OperationErrorType::Generic("busy".to_string()),
+            },
+        ));
+    }
+
+    // A failure while the window is closed is shown by a notification, which the exit waits for;
+    // once it is sent the exit goes on.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn a_failure_with_the_window_closed_is_notified_before_the_app_exits()
+    -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.core.set_main_window_id(None);
+
+        fail_delete(&mut app, 7, Controller::default());
+
+        assert_eq!(app.failure_notices_pending, 1);
+        assert!(!app.exit_ready(), "the app would exit before the notice");
+        let task = app.update(super::Message::FailureNotified);
+        assert_eq!(app.failure_notices_pending, 0);
+        assert!(
+            matches!(task_result(task).await, super::Message::PersistenceFlushed),
+            "the exit did not start once the notice was sent"
+        );
+        Ok(())
+    }
+
+    // With the window open the dialog says it, the desktop shows it in a window of its own, and a
+    // cancel the user made needs no notice.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn a_failure_is_notified_only_when_nobody_can_see_the_dialog() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut open = test_app(&dir);
+        fail_delete(&mut open, 7, Controller::default());
+        assert_eq!(open.failure_notices_pending, 0, "the window is open");
+
+        let mut desktop = test_app(&dir);
+        desktop.mode = super::Mode::Desktop;
+        // How the desktop applet's core is left with no main window.
+        desktop
+            .core
+            .set_main_window_id(Some(cosmic::iced::window::Id::NONE));
+        fail_delete(&mut desktop, 7, Controller::default());
+        assert_eq!(
+            desktop.failure_notices_pending, 0,
+            "the desktop shows the dialog"
+        );
+
+        let mut cancelled = test_app(&dir);
+        cancelled.core.set_main_window_id(None);
+        let controller = Controller::default();
+        controller.cancel();
+        fail_delete(&mut cancelled, 7, controller);
+        assert_eq!(
+            cancelled.failure_notices_pending, 0,
+            "the user cancelled it"
+        );
         Ok(())
     }
 
