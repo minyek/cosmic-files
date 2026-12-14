@@ -75,7 +75,7 @@ use crate::mime_app::{self, MimeApp, MimeAppCache, MimeAppMatch};
 use crate::mounter::{
     MOUNTERS, MounterAuth, MounterItem, MounterItems, MounterKey, MounterMessage,
 };
-use crate::operation::item_error::{self, ErrorResolution, ItemFailure};
+use crate::operation::item_error::{self, ErrorResolution, ItemAction, ItemFailure};
 use crate::operation::{
     Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
 };
@@ -191,7 +191,22 @@ fn failed_operations_title<C>(
     }
 }
 
-/// The operations that copy or move again what the listed failed operations skipped; an
+/// The dialog title for an item that an operation of the kind `action` could not process.
+fn item_error_title(action: &ItemAction, filename: &str) -> String {
+    match action {
+        ItemAction::CopyMove => fl!("item-error-title", filename = filename),
+        ItemAction::Delete => fl!("item-error-delete-title", filename = filename),
+        ItemAction::PermanentlyDelete => {
+            fl!("item-error-permanently-delete-title", filename = filename)
+        }
+        ItemAction::DeleteFromTrash(_) => {
+            fl!("item-error-delete-from-trash-title", filename = filename)
+        }
+        ItemAction::Restore(_) => fl!("item-error-restore-title", filename = filename),
+    }
+}
+
+/// The operations that run again the items the listed failed operations skipped; an
 /// operation that failed outright, or has left the history, adds none.
 pub(crate) fn retry_skipped<C>(
     failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
@@ -1841,7 +1856,7 @@ impl App {
                         OperationErrorType::Generic(_) | OperationErrorType::Cancelled { .. } => {
                             failed.push(id);
                         }
-                        // What did move or copy is shown as a success would show it.
+                        // What the operation did is shown as a success would show it.
                         OperationErrorType::Skipped { selection, .. } => {
                             failed.push(id);
                             if let Operation::Move { to, .. } = &op {
@@ -7095,7 +7110,7 @@ impl Application for App {
                     |name| name.to_string_lossy(),
                 );
                 widget::dialog()
-                    .title(fl!("item-error-title", filename = filename))
+                    .title(item_error_title(&failure.action, &filename))
                     .body(failure.message.clone())
                     .icon(icon::from_name("dialog-error").size(64))
                     .control(widget::text::body(failure.path.display().to_string()))
@@ -8130,7 +8145,8 @@ mod tests {
         cap_operation_history, classify_events, failed_operation_text, failed_operations_text,
         failed_operations_title, pause_all_action, retry_extract_with_password, retry_skipped,
     };
-    use crate::operation::item_error::{ErrorResolution, ItemFailure};
+    use crate::fl;
+    use crate::operation::item_error::{ErrorResolution, ItemAction, ItemFailure};
     use crate::operation::{Controller, OperationError, OperationErrorType, OperationSelection};
 
     fn event(kind: EventKind, path: &str) -> DebouncedEvent {
@@ -8527,6 +8543,43 @@ mod tests {
             paths: paths.iter().map(PathBuf::from).collect(),
             to: PathBuf::from(to),
         }
+    }
+
+    // The dialog names what the operation was doing to the item.
+    #[test]
+    fn the_item_error_dialog_title_names_the_action() {
+        let item = crate::trash::TrashItem::for_test(
+            PathBuf::from("/trash/files/doc"),
+            PathBuf::from("/home/doc"),
+            crate::trash::TrashItemSize::Entries(0),
+        );
+        let cases = [
+            (ItemAction::CopyMove, fl!("item-error-title", filename = "doc")),
+            (
+                ItemAction::Delete,
+                fl!("item-error-delete-title", filename = "doc"),
+            ),
+            (
+                ItemAction::PermanentlyDelete,
+                fl!("item-error-permanently-delete-title", filename = "doc"),
+            ),
+            (
+                ItemAction::DeleteFromTrash(item.clone()),
+                fl!("item-error-delete-from-trash-title", filename = "doc"),
+            ),
+            (
+                ItemAction::Restore(item),
+                fl!("item-error-restore-title", filename = "doc"),
+            ),
+        ];
+
+        for (action, expected) in &cases {
+            assert_eq!(&super::item_error_title(action, "doc"), expected);
+        }
+        let mut titles: Vec<_> = cases.iter().map(|(_, title)| title.clone()).collect();
+        titles.sort();
+        titles.dedup();
+        assert_eq!(titles.len(), cases.len(), "two actions share a title");
     }
 
     // Retry skipped copies each skipped item again into the folder it was to land in, one copy

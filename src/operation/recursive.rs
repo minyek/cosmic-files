@@ -1,9 +1,9 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::item_error::{self, ErrorPolicy, ErrorResolution, ItemFailure};
+use super::item_error::{self, Answer, ErrorPolicy, ErrorResolution, ItemFailure, OnError};
 use super::walk::{Entry, EntryKind, SourceWalk};
-use super::{Controller, ControllerState, OperationSelection, ReplaceResult, copy_unique_path};
+use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
 use anyhow::Context as AnyhowContext;
 use compio::BufResult;
@@ -57,12 +57,6 @@ pub enum OpFlow {
     Cancelled,
 }
 
-/// What happens to an item after the user answered for its failure; a cancel ends the operation.
-enum Answer {
-    Retry,
-    Skip,
-}
-
 struct OpResult {
     flow: OpFlow,
     sync_file: Option<compio::fs::File>,
@@ -113,15 +107,6 @@ pub trait OnReplace:
 }
 impl<F> OnReplace for F where
     F: for<'a> Fn(&'a Op, usize) -> Pin<Box<dyn Future<Output = ReplaceResult> + 'a>> + 'static
-{
-}
-
-pub trait OnError:
-    for<'a> Fn(&'a ItemFailure) -> Pin<Box<dyn Future<Output = ErrorResolution> + 'a>> + 'static
-{
-}
-impl<F> OnError for F where
-    F: for<'a> Fn(&'a ItemFailure) -> Pin<Box<dyn Future<Output = ErrorResolution> + 'a>> + 'static
 {
 }
 
@@ -355,28 +340,13 @@ impl Context {
     /// Asks what to do with `failure`, unless Skip with Apply to all was chosen before. A cancel
     /// or pause made while the user was asked takes effect before the answer.
     async fn answer(&mut self, failure: &ItemFailure) -> Result<Answer, OperationError> {
-        let resolution = if self.policy.skips_all() {
-            ErrorResolution::Skip(true)
-        } else {
-            (self.on_error)(failure).await
-        };
-        self.controller
-            .check()
-            .await
-            .map_err(|s| OperationError::from_state(s, &self.controller))?;
-        match resolution {
-            ErrorResolution::Retry => Ok(Answer::Retry),
-            ErrorResolution::Skip(apply_to_all) => {
-                if apply_to_all {
-                    self.policy.choose_skip_all();
-                }
-                Ok(Answer::Skip)
-            }
-            ErrorResolution::Cancel => Err(OperationError::from_state(
-                ControllerState::Cancelled,
-                &self.controller,
-            )),
-        }
+        item_error::answer_item_error(
+            &self.controller,
+            &mut self.policy,
+            self.on_error.as_ref(),
+            failure,
+        )
+        .await
     }
 
     /// What the operation selected, and the items it skipped after a failure.

@@ -136,6 +136,10 @@ skip = Skip
 
 ## Item Error Dialog
 item-error-title = Can't copy or move "{$filename}"
+item-error-delete-title = Can't move "{$filename}" to the trash
+item-error-permanently-delete-title = Can't permanently delete "{$filename}"
+item-error-delete-from-trash-title = Can't delete "{$filename}" from the trash
+item-error-restore-title = Can't restore "{$filename}"
 retry = Retry
 
 ## Set as Executable and Launch Dialog

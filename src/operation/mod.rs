@@ -2,8 +2,10 @@ use compio::runtime::JoinError;
 use cosmic::iced::futures::channel::mpsc::Sender;
 use cosmic::iced::futures::{self, SinkExt, StreamExt, stream};
 use std::borrow::Cow;
+use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -33,7 +35,7 @@ pub mod reader;
 pub mod item_error;
 mod walk;
 
-use self::item_error::{ErrorResolution, ItemFailure};
+use self::item_error::{ErrorPolicy, ErrorResolution, ItemAction, ItemFailure, OnError};
 use self::recursive::{Context, Method, OpFlow};
 pub mod recursive;
 
@@ -199,7 +201,7 @@ pub(crate) async fn handle_item_error(
     rx.recv().await.unwrap_or(ErrorResolution::Cancel)
 }
 
-/// Ends a copy or move that skipped items as failed, listing them, unless it was cancelled
+/// Ends an operation that skipped items as failed, listing them, unless it was cancelled
 /// meanwhile: a cancel is never reported as a failure.
 async fn end_with_skips(
     controller: &Controller,
@@ -222,6 +224,121 @@ async fn end_with_skips(
             selection,
         },
     })
+}
+
+/// What a loop over items did: the items it finished, and the failures the user skipped.
+struct ItemRun<T> {
+    done: Vec<T>,
+    failures: Vec<ItemFailure>,
+}
+
+/// The answer to an item error, asked through the dialog of the message channel.
+fn ask_through(msg_tx: Arc<TokioMutex<Sender<Message>>>) -> impl OnError {
+    move |failure| Box::pin(handle_item_error(msg_tx.clone(), failure.clone()))
+}
+
+/// A blocking task that did not finish, as the error of an attempt: it ends the operation.
+fn join_failure(err: JoinError) -> Box<dyn Error> {
+    Box::new(operation_error_from_join(err))
+}
+
+/// Runs `attempt` on each of `items` with the Retry, Skip and Cancel handling of `run_item`;
+/// `describe` gives each item's action and path. Progress is the share of items reached.
+async fn run_items<T, Fut>(
+    items: Vec<T>,
+    controller: &Controller,
+    on_error: impl OnError,
+    describe: impl Fn(&T) -> (ItemAction, PathBuf),
+    attempt: impl Fn(T) -> Fut,
+) -> Result<ItemRun<T>, OperationError>
+where
+    T: Clone,
+    Fut: Future<Output = Result<(), Box<dyn Error>>>,
+{
+    let total = items.len();
+    let mut policy = ErrorPolicy::default();
+    let mut done = Vec::with_capacity(total);
+    for (i, item) in items.into_iter().enumerate() {
+        controller.set_progress(i as f32 / total as f32);
+        let (action, path) = describe(&item);
+        if item_error::run_item(controller, &mut policy, &on_error, &action, &path, || {
+            attempt(item.clone())
+        })
+        .await?
+        {
+            done.push(item);
+        }
+    }
+    Ok(ItemRun {
+        done,
+        failures: policy.into_skipped(),
+    })
+}
+
+/// The selection after a restore: the original paths of the items it restored. An item the user
+/// skipped is not in it.
+fn restored_selection(restored: Vec<TrashItem>) -> OperationSelection {
+    OperationSelection {
+        ignored: Vec::new(),
+        selected: restored
+            .into_iter()
+            .map(|item| item.original_path)
+            .collect(),
+        moved: Vec::new(),
+    }
+}
+
+/// Runs `attempt` on each of `items` on a blocking thread, with the handling of `run_items`, in
+/// a task of its own on the runtime thread, where the dialog callback, which is not `Send`, can
+/// live. A success selects what `select` gives for the finished items; skipped items end it as a
+/// failure listing them.
+async fn perform_items<T, E>(
+    items: Vec<T>,
+    msg_tx: Arc<TokioMutex<Sender<Message>>>,
+    controller: Controller,
+    describe: impl Fn(&T) -> (ItemAction, PathBuf) + Send + 'static,
+    attempt: impl Fn(T) -> Result<(), E> + Clone + Send + 'static,
+    select: impl FnOnce(Vec<T>) -> OperationSelection + Send + 'static,
+) -> Result<OperationSelection, OperationError>
+where
+    T: Clone + Send + 'static,
+    E: Send + 'static,
+    Box<dyn Error>: From<E>,
+{
+    compio::runtime::spawn(async move {
+        let run = run_items(items, &controller, ask_through(msg_tx), describe, |item| {
+            let attempt = attempt.clone();
+            async move {
+                compio::runtime::spawn_blocking(move || attempt(item))
+                    .await
+                    .map_err(join_failure)?
+                    .map_err(Box::<dyn Error>::from)
+            }
+        })
+        .await?;
+        let selection = select(run.done);
+        if run.failures.is_empty() {
+            Ok(selection)
+        } else {
+            end_with_skips(&controller, run.failures, selection).await
+        }
+    })
+    .await
+    .map_err(operation_error_from_join)?
+}
+
+/// Removes the file, link or folder at `path` for good.
+fn remove_path(path: PathBuf) -> io::Result<()> {
+    if path.is_symlink() || path.is_file() {
+        fs::remove_file(path)
+    } else if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "File to delete is not symlink, file or directory",
+        ))
+    }
 }
 
 fn get_directory_name(file_name: &str) -> &str {
@@ -630,7 +747,7 @@ pub enum Operation {
 pub enum OperationErrorType {
     Generic(String),
     PasswordRequired,
-    /// A copy or move left these items behind and finished the rest, selecting what it did.
+    /// An operation left these items behind and finished the rest, selecting what it did.
     Skipped {
         failures: Vec<item_error::ItemFailure>,
         selection: OperationSelection,
@@ -1080,47 +1197,31 @@ impl Operation {
                 copy_or_move(paths, to, Method::Copy, msg_tx, controller).await
             }
             Self::Delete { paths } => {
-                let total = paths.len();
-                for (i, path) in paths.into_iter().enumerate() {
-                    // The pause is awaited: this loop runs on the runtime thread every other
-                    // operation shares, so blocking here would stall them all until resume.
-                    controller
-                        .check()
-                        .await
-                        .map_err(|s| OperationError::from_state(s, &controller))?;
-
-                    controller.set_progress((i as f32) / (total as f32));
-
-                    compio::runtime::spawn_blocking(|| Trash::trash(path))
-                        .await
-                        .map_err(operation_error_from_join)?
-                        .map_err(|e| OperationError::from_err(e, &controller))?;
-                }
-                Ok(OperationSelection::default())
+                perform_items(
+                    paths,
+                    msg_tx.clone(),
+                    controller.clone(),
+                    |path| (ItemAction::Delete, path.clone()),
+                    Trash::trash::<PathBuf>,
+                    |_| OperationSelection::default(),
+                )
+                .await
             }
             Self::DeleteTrash { items } => {
-                let controller_clone = controller.clone();
-                compio::runtime::spawn_blocking(move || -> Result<(), OperationError> {
-                    let controller = controller_clone;
-                    let count = items.len();
-                    for (i, item) in items.into_iter().enumerate() {
-                        futures::executor::block_on(async {
-                            controller
-                                .check()
-                                .await
-                                .map_err(|s| OperationError::from_state(s, &controller))
-                        })?;
-
-                        controller.set_progress(i as f32 / count as f32);
-
-                        Trash::purge(item).map_err(|e| OperationError::from_err(e, &controller))?;
-                    }
-                    Ok(())
-                })
+                perform_items(
+                    items,
+                    msg_tx.clone(),
+                    controller.clone(),
+                    |item| {
+                        (
+                            ItemAction::DeleteFromTrash(item.clone()),
+                            item.original_path.clone(),
+                        )
+                    },
+                    Trash::purge,
+                    |_| OperationSelection::default(),
+                )
                 .await
-                .map_err(operation_error_from_join)?
-                .map_err(|e| OperationError::from_err(e, &controller))?;
-                Ok(OperationSelection::default())
             }
             Self::EmptyTrash => {
                 let controller_clone = controller.clone();
@@ -1274,33 +1375,15 @@ impl Operation {
             .await
             .map_err(operation_error_from_join)?,
             Self::PermanentlyDelete { paths } => {
-                let total = paths.len();
-                for (idx, path) in paths.into_iter().enumerate() {
-                    controller
-                        .check()
-                        .await
-                        .map_err(|s| OperationError::from_state(s, &controller))?;
-
-                    controller.set_progress((idx as f32) / (total as f32));
-
-                    tokio::task::spawn_blocking(|| {
-                        if path.is_symlink() || path.is_file() {
-                            fs::remove_file(path)
-                        } else if path.is_dir() {
-                            fs::remove_dir_all(path)
-                        } else {
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "File to delete is not symlink, file or directory",
-                            ))
-                        }
-                    })
-                    .await
-                    .map_err(|e| OperationError::from_err(e, &controller))?
-                    .map_err(|e| OperationError::from_err(e, &controller))?;
-                }
-
-                Ok(OperationSelection::default())
+                perform_items(
+                    paths.into_vec(),
+                    msg_tx.clone(),
+                    controller.clone(),
+                    |path| (ItemAction::PermanentlyDelete, path.clone()),
+                    remove_path,
+                    |_| OperationSelection::default(),
+                )
+                .await
             }
             Self::RemoveFromRecents { paths } => {
                 tokio::task::spawn_blocking(move || {
@@ -1335,28 +1418,20 @@ impl Operation {
             .await
             .map_err(operation_error_from_join)?,
             Self::Restore { items } => {
-                let total = items.len();
-                let mut paths = Vec::with_capacity(total);
-                for (i, item) in items.into_iter().enumerate() {
-                    controller
-                        .check()
-                        .await
-                        .map_err(|s| OperationError::from_state(s, &controller))?;
-
-                    controller.set_progress((i as f32) / (total as f32));
-
-                    paths.push(item.original_path.clone());
-
-                    compio::runtime::spawn_blocking(|| Trash::restore(item))
-                        .await
-                        .map_err(operation_error_from_join)?
-                        .map_err(|e| OperationError::from_err(e, &controller))?;
-                }
-                Ok(OperationSelection {
-                    ignored: Vec::new(),
-                    selected: paths,
-                    moved: Vec::new(),
-                })
+                perform_items(
+                    items,
+                    msg_tx.clone(),
+                    controller.clone(),
+                    |item| {
+                        (
+                            ItemAction::Restore(item.clone()),
+                            item.original_path.clone(),
+                        )
+                    },
+                    Trash::restore,
+                    restored_selection,
+                )
+                .await
             }
             Self::SetExecutableAndLaunch { path } => {
                 controller
@@ -1467,11 +1542,11 @@ mod tests {
     use test_log::test;
     use tokio::sync;
 
-    use super::item_error::{self, ErrorResolution};
+    use super::item_error::{self, ErrorResolution, ItemAction, ItemFailure};
     use super::{
         Controller, JoinError, Operation, OperationError, OperationErrorType, OperationSelection,
-        ReplaceResult, operation_error_from_join, rename_noreplace_unsupported,
-        rename_noreplace_where_supported,
+        ReplaceResult, ask_through, operation_error_from_join, rename_noreplace_unsupported,
+        rename_noreplace_where_supported, restored_selection, run_items,
     };
     use crate::app::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, empty_fs, filter_dirs, filter_files,
@@ -1479,6 +1554,7 @@ mod tests {
     };
     use crate::app::{DialogPage, Message};
     use crate::fl;
+    use crate::trash::{TrashItem, TrashItemSize};
 
     /// Simple wrapper around `[Operation::Copy]`
     pub async fn operation_copy(
@@ -1575,6 +1651,35 @@ mod tests {
             }
         };
         future::join(run, answer).await.0
+    }
+
+    /// Performs `operation` under `controller`, answering each item error with what `answer`
+    /// returns for it, and returns the result and the number of item errors asked.
+    async fn perform_asking(
+        operation: Operation,
+        controller: Controller,
+        mut answer: impl FnMut(&ItemFailure) -> ErrorResolution,
+    ) -> (Result<OperationSelection, OperationError>, usize) {
+        let (tx, mut rx) = mpsc::channel(1);
+        let run = async move {
+            operation
+                .perform(&sync::Mutex::new(tx).into(), controller)
+                .await
+        };
+        let answering = async move {
+            let mut asked = 0;
+            while let Some(msg) = rx.next().await {
+                if let Message::DialogPush(DialogPage::ItemError { failure, tx, .. }, _) = msg {
+                    asked += 1;
+                    tx.send(answer(&failure))
+                        .await
+                        .expect("the operation waits for the item error answer");
+                }
+            }
+            asked
+        };
+        let (result, asked) = future::join(run, answering).await;
+        (result, asked)
     }
 
     /// A folder to copy holding a good file and a FIFO, which a copy cannot read, and an empty
@@ -2681,28 +2786,21 @@ mod tests {
         Ok(())
     }
 
-    async fn operation_delete(paths: Vec<PathBuf>) -> Result<OperationSelection, OperationError> {
-        let (tx, mut rx) = mpsc::channel(1);
-
-        let handle_delete = async move {
-            Operation::Delete { paths }
-                .perform(&sync::Mutex::new(tx).into(), Controller::default())
-                .await
-        };
-
-        // Drain progress messages so the bounded channel never blocks the operation.
-        let handle_messages = async move { while rx.next().await.is_some() {} };
-
-        future::join(handle_messages, handle_delete).await.1
-    }
-
-    /// Starts a paused delete of `path` as a task on the current runtime.
     fn spawn_paused_delete(
         path: PathBuf,
         controller: &Controller,
     ) -> compio::runtime::JoinHandle<Result<OperationSelection, OperationError>> {
         let (tx, mut rx) = mpsc::channel(1);
-        compio::runtime::spawn(async move { while rx.next().await.is_some() {} }).detach();
+        compio::runtime::spawn(async move {
+            while let Some(msg) = rx.next().await {
+                if let Message::DialogPush(DialogPage::ItemError { tx, .. }, _) = msg {
+                    tx.send(ErrorResolution::Skip(false))
+                        .await
+                        .expect("the delete waits for the item error answer");
+                }
+            }
+        })
+        .detach();
         controller.pause();
         let controller = controller.clone();
         compio::runtime::spawn(async move {
@@ -2755,10 +2853,17 @@ mod tests {
         let err = delete
             .await
             .expect("the delete task should finish")
-            .expect_err("trashing a path that does not exist fails");
-        let unpaused = operation_delete(vec![missing])
-            .await
-            .expect_err("a delete that never paused fails on the missing path");
+            .expect_err("trashing a path that does not exist is skipped, which fails the delete");
+        let unpaused = perform_answering(
+            Operation::Delete {
+                paths: vec![missing.clone()],
+            },
+            Controller::default(),
+            Answers::skip_failed_items(),
+        )
+        .await
+        .expect_err("a delete that never paused skips the missing path");
+        assert_eq!(skipped_paths(&err), [missing]);
         assert_eq!(err.to_string(), unpaused.to_string());
         Ok(())
     }
@@ -2771,13 +2876,277 @@ mod tests {
         let missing = fs.path().join("does-not-exist");
         assert!(!missing.exists());
 
-        let result = operation_delete(vec![missing]).await;
+        let result = perform_answering(
+            Operation::Delete {
+                paths: vec![missing.clone()],
+            },
+            Controller::default(),
+            Answers::skip_failed_items(),
+        )
+        .await;
 
-        assert!(
-            result.is_err(),
-            "Delete of a nonexistent path should surface an error, not report success"
+        let err = result.expect_err("Delete of a nonexistent path should not report success");
+        assert_eq!(skipped_paths(&err), [missing]);
+
+        Ok(())
+    }
+
+    // Delete, permanently delete, delete from trash and restore each carry on past a failing item
+    // and end listing the ones the user skipped.
+    #[test(compio::test)]
+    async fn each_item_operation_ends_listing_the_items_it_skipped() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let (one, two) = (fs.path().join("missing-1"), fs.path().join("missing-2"));
+        let trashed = |name: &str, original: &PathBuf| {
+            TrashItem::for_test(
+                fs.path().join("trash").join(name),
+                original.clone(),
+                TrashItemSize::Entries(0),
+            )
+        };
+        let operations = [
+            Operation::Delete {
+                paths: vec![one.clone(), two.clone()],
+            },
+            Operation::PermanentlyDelete {
+                paths: vec![one.clone(), two.clone()].into(),
+            },
+            Operation::DeleteTrash {
+                items: vec![trashed("1", &one), trashed("2", &two)],
+            },
+            Operation::Restore {
+                items: vec![trashed("1", &one), trashed("2", &two)],
+            },
+        ];
+
+        for operation in operations {
+            let name = format!("{operation:?}");
+            let err = perform_answering(
+                operation,
+                Controller::default(),
+                Answers::skip_failed_items(),
+            )
+            .await
+            .expect_err("skipped items end the operation listing them");
+
+            let OperationErrorType::Skipped { failures, .. } = &err.kind else {
+                panic!("{name} did not end listing its skipped items: {err:?}");
+            };
+            assert_eq!(
+                failures.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+                [one.clone(), two.clone()],
+                "{name} did not list both skipped items in the order they failed"
+            );
+        }
+        Ok(())
+    }
+
+    // The good item is deleted while the failing ones around it are skipped.
+    #[test(compio::test)]
+    async fn a_permanent_delete_removes_what_it_can_and_lists_the_rest() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let (first, good, last) = (
+            fs.path().join("missing-1"),
+            fs.path().join("good.txt"),
+            fs.path().join("missing-2"),
         );
+        fs::write(&good, b"good")?;
 
+        let err = perform_answering(
+            Operation::PermanentlyDelete {
+                paths: vec![first.clone(), good.clone(), last.clone()].into(),
+            },
+            Controller::default(),
+            Answers::skip_failed_items(),
+        )
+        .await
+        .expect_err("the two missing paths are skipped");
+
+        assert!(!good.exists());
+        assert_eq!(skipped_paths(&err), [first, last]);
+        Ok(())
+    }
+
+    // Skip with Apply to all asks once for every failing item of the operation.
+    #[test(compio::test)]
+    async fn skip_all_asks_once_for_a_whole_operation() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|i| fs.path().join(format!("missing-{i}")))
+            .collect();
+
+        let (result, asked) = perform_asking(
+            Operation::PermanentlyDelete {
+                paths: paths.clone().into(),
+            },
+            Controller::default(),
+            |_| ErrorResolution::Skip(true),
+        )
+        .await;
+
+        assert_eq!(asked, 1);
+        assert_eq!(
+            skipped_paths(&result.expect_err("every item was skipped")),
+            paths
+        );
+        Ok(())
+    }
+
+    // Retry runs the failed item again, and it succeeds once what stopped it is gone.
+    #[test(compio::test)]
+    async fn retry_deletes_the_item_once_its_cause_is_gone() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let later = fs.path().join("appears-later");
+        let created = later.clone();
+
+        let (result, asked) = perform_asking(
+            Operation::PermanentlyDelete {
+                paths: vec![later.clone()].into(),
+            },
+            Controller::default(),
+            move |_| {
+                fs::write(&created, b"now here").expect("the test file is written");
+                ErrorResolution::Retry
+            },
+        )
+        .await;
+
+        result.expect("the retried delete succeeds");
+        assert_eq!(asked, 1);
+        assert!(!later.exists());
+        Ok(())
+    }
+
+    // A restore selects the original paths of the items it restored, in order.
+    #[test]
+    fn a_restore_selects_only_what_it_restored() {
+        let restored = |trashed: &str, original: &str| {
+            TrashItem::for_test(
+                PathBuf::from(trashed),
+                PathBuf::from(original),
+                TrashItemSize::Entries(0),
+            )
+        };
+
+        let selection = restored_selection(vec![
+            restored("/trash/files/a", "/home/a"),
+            restored("/trash/files/b", "/home/b"),
+        ]);
+
+        assert_eq!(
+            selection.selected,
+            [PathBuf::from("/home/a"), PathBuf::from("/home/b")]
+        );
+        assert!(selection.ignored.is_empty() && selection.moved.is_empty());
+    }
+
+    // Only the items that were not skipped count as done, which is what Restore selects.
+    #[test(compio::test)]
+    async fn a_loop_over_items_finishes_only_the_items_it_did_not_skip() {
+        let controller = Controller::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let answers = async move {
+            while let Some(msg) = rx.next().await {
+                if let Message::DialogPush(DialogPage::ItemError { tx, .. }, _) = msg {
+                    tx.send(ErrorResolution::Skip(false))
+                        .await
+                        .expect("the loop waits for the answer");
+                }
+            }
+        };
+        let run = async move {
+            run_items(
+                vec![1, 2, 3],
+                &controller,
+                ask_through(sync::Mutex::new(tx).into()),
+                |n| (ItemAction::Delete, PathBuf::from(format!("/item-{n}"))),
+                |n| async move {
+                    if n == 2 {
+                        Err("not this one".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await
+        };
+
+        let (run, ()) = future::join(run, answers).await;
+
+        let run = run.expect("a skipped item does not end the loop");
+        assert_eq!(run.done, [1, 3]);
+        assert_eq!(
+            run.failures
+                .iter()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>(),
+            [PathBuf::from("/item-2")]
+        );
+    }
+
+    // A restore that skipped an item selects only the items it restored.
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn a_restore_that_skipped_an_item_selects_only_what_it_restored() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let trash = fs.path().join("trash");
+        fs::create_dir(&trash)?;
+        fs::write(trash.join("restored"), b"restored")?;
+        let (missing, restored) = (fs.path().join("missing"), fs.path().join("restored"));
+        let items = vec![
+            TrashItem::for_test(
+                trash.join("missing"),
+                missing.clone(),
+                TrashItemSize::Bytes(0),
+            ),
+            TrashItem::for_test(
+                trash.join("restored"),
+                restored.clone(),
+                TrashItemSize::Bytes(8),
+            ),
+        ];
+
+        let err = perform_answering(
+            Operation::Restore { items },
+            Controller::default(),
+            Answers::skip_failed_items(),
+        )
+        .await
+        .expect_err("the missing item is skipped");
+
+        let OperationErrorType::Skipped { selection, .. } = &err.kind else {
+            panic!("expected the skipped items, got {err:?}");
+        };
+        assert_eq!(fs::read(&restored)?, b"restored");
+        assert_eq!(skipped_paths(&err), [missing]);
+        assert_eq!(selection.selected, [restored]);
+        Ok(())
+    }
+
+    // Cancel in the dialog ends a delete from the trash as cancelled, not failed.
+    #[test(compio::test)]
+    async fn cancelling_the_dialog_ends_a_delete_from_trash_cancelled() -> io::Result<()> {
+        let fs = empty_fs()?;
+        let item = TrashItem::for_test(
+            fs.path().join("trash/1"),
+            fs.path().join("missing"),
+            TrashItemSize::Entries(0),
+        );
+        let controller = Controller::default();
+
+        let result = perform_answering(
+            Operation::DeleteTrash { items: vec![item] },
+            controller.clone(),
+            Answers {
+                replace: ReplaceResult::Cancel,
+                item_error: ErrorResolution::Cancel,
+            },
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(controller.is_cancelled());
+        assert!(!controller.is_failed());
         Ok(())
     }
 

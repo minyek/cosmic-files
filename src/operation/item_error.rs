@@ -1,14 +1,17 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt::Write;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use rustc_hash::FxHashMap;
 
 use super::recursive::GioCopyError;
-use super::{Operation, OperationError};
+use super::{Controller, ControllerState, Operation, OperationError};
+use crate::trash::TrashItem;
 
-/// The user's answer to an item a copy or move could not process.
+/// The user's answer to an item an operation could not process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorResolution {
     Retry,
@@ -18,10 +21,24 @@ pub enum ErrorResolution {
     Cancel,
 }
 
-/// An item a copy or move could not process.
+/// What an operation was doing to the item it could not process.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ItemAction {
+    CopyMove,
+    Delete,
+    PermanentlyDelete,
+    /// Deleting a trashed item for good; the item itself tells two trashed copies of one path apart.
+    DeleteFromTrash(TrashItem),
+    Restore(TrashItem),
+}
+
+/// An item an operation could not process.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ItemFailure {
+    pub action: ItemAction,
+    /// The item's path, a trashed item's original path.
     pub path: PathBuf,
+    /// Where a copy or move was taking it; the item's own path for every other action.
     pub to: PathBuf,
     /// The error with each of its causes.
     pub message: String,
@@ -32,6 +49,7 @@ pub struct ItemFailure {
 impl ItemFailure {
     pub fn new(path: &Path, to: &Path, message: String) -> Self {
         Self {
+            action: ItemAction::CopyMove,
             path: path.to_path_buf(),
             to: to.to_path_buf(),
             message,
@@ -40,8 +58,98 @@ impl ItemFailure {
     }
 }
 
+/// What happens to an item after the user answered for its failure; a cancel ends the operation.
+pub enum Answer {
+    Retry,
+    Skip,
+}
+
+pub trait OnError:
+    for<'a> Fn(&'a ItemFailure) -> Pin<Box<dyn Future<Output = ErrorResolution> + 'a>> + 'static
+{
+}
+impl<F> OnError for F where
+    F: for<'a> Fn(&'a ItemFailure) -> Pin<Box<dyn Future<Output = ErrorResolution> + 'a>> + 'static
+{
+}
+
+/// Asks what to do with `failure`, unless Skip with Apply to all was chosen before. A cancel or
+/// pause made while the user was asked takes effect before the answer.
+pub async fn answer_item_error(
+    controller: &Controller,
+    policy: &mut ErrorPolicy,
+    on_error: &dyn OnError,
+    failure: &ItemFailure,
+) -> Result<Answer, OperationError> {
+    let resolution = if policy.skips_all() {
+        ErrorResolution::Skip(true)
+    } else {
+        on_error(failure).await
+    };
+    controller
+        .check()
+        .await
+        .map_err(|s| OperationError::from_state(s, controller))?;
+    match resolution {
+        ErrorResolution::Retry => Ok(Answer::Retry),
+        ErrorResolution::Skip(apply_to_all) => {
+            if apply_to_all {
+                policy.choose_skip_all();
+            }
+            Ok(Answer::Skip)
+        }
+        ErrorResolution::Cancel => Err(OperationError::from_state(
+            ControllerState::Cancelled,
+            controller,
+        )),
+    }
+}
+
+/// Runs `attempt` on the item at `path` until it succeeds, which returns `true`, or the user skips
+/// it, which returns `false`. A cancel ends the operation: one made before an attempt, during a
+/// failing one, or in the dialog. A pause holds the next attempt and the next question.
+pub async fn run_item<F, Fut>(
+    controller: &Controller,
+    policy: &mut ErrorPolicy,
+    on_error: &dyn OnError,
+    action: &ItemAction,
+    path: &Path,
+    mut attempt: F,
+) -> Result<bool, OperationError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), Box<dyn Error>>>,
+{
+    loop {
+        controller
+            .check()
+            .await
+            .map_err(|s| OperationError::from_state(s, controller))?;
+        let err = match attempt().await {
+            Ok(()) => return Ok(true),
+            Err(err) => err,
+        };
+        let failure = ItemFailure {
+            action: action.clone(),
+            ..classify(err, path, path)?
+        };
+        controller
+            .check()
+            .await
+            .map_err(|s| OperationError::from_state(s, controller))?;
+        match answer_item_error(controller, policy, on_error, &failure).await? {
+            Answer::Retry => {}
+            Answer::Skip => {
+                policy.skip(failure);
+                return Ok(false);
+            }
+        }
+    }
+}
+
 /// Tells a stop of the whole operation, which a cancel inside a copy raises and which is
-/// returned as it is, from a failure of the item copied from `path` to `to`.
+/// returned as it is, from a failure of the item at `path`, which a copy or move was taking
+/// to `to`.
 pub fn classify(
     err: Box<dyn Error>,
     path: &Path,
@@ -72,7 +180,7 @@ fn error_chain(err: &dyn Error) -> String {
     text
 }
 
-/// What a copy or move has decided about the items it left behind.
+/// What an operation has decided about the items it left behind.
 #[derive(Debug, Default)]
 pub struct ErrorPolicy {
     skip_all: bool,
@@ -141,7 +249,8 @@ impl ErrorPolicy {
     }
 }
 
-/// The operations that copy or move again the items `operation` skipped after `failures`.
+/// The operations that run again the items `operation` skipped after `failures`; none for an
+/// operation that does not retry its items.
 pub fn retry_operations(operation: &Operation, failures: &[ItemFailure]) -> Vec<Operation> {
     match operation {
         Operation::Copy { .. } => by_destination_folder(failures)
@@ -185,7 +294,54 @@ pub fn retry_operations(operation: &Operation, failures: &[ItemFailure]) -> Vec<
                 }]
             }
         }
+        Operation::Delete { .. } => retry_paths(failures, |paths| Operation::Delete { paths }),
+        Operation::PermanentlyDelete { .. } => {
+            retry_paths(failures, |paths| Operation::PermanentlyDelete {
+                paths: paths.into(),
+            })
+        }
+        Operation::DeleteTrash { .. } => {
+            retry_trash_items(failures, |items| Operation::DeleteTrash { items })
+        }
+        Operation::Restore { .. } => {
+            retry_trash_items(failures, |items| Operation::Restore { items })
+        }
         _ => Vec::new(),
+    }
+}
+
+/// One operation over the skipped paths, in the order they failed, or none.
+fn retry_paths(
+    failures: &[ItemFailure],
+    operation: impl FnOnce(Vec<PathBuf>) -> Operation,
+) -> Vec<Operation> {
+    let paths: Vec<PathBuf> = failures
+        .iter()
+        .map(|failure| failure.path.clone())
+        .collect();
+    if paths.is_empty() {
+        Vec::new()
+    } else {
+        vec![operation(paths)]
+    }
+}
+
+/// One operation over the trashed items the failures carry, in the order they failed, or none.
+fn retry_trash_items(
+    failures: &[ItemFailure],
+    operation: impl FnOnce(Vec<TrashItem>) -> Operation,
+) -> Vec<Operation> {
+    let items: Vec<TrashItem> = failures
+        .iter()
+        .filter_map(|failure| match &failure.action {
+            ItemAction::DeleteFromTrash(item) | ItemAction::Restore(item) => Some(item.clone()),
+            _ => None,
+        })
+        .collect();
+    if items.is_empty() {
+        Vec::new()
+    } else {
+        vec![operation(items)]
     }
 }
 
@@ -260,3 +416,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod run_item_tests;
