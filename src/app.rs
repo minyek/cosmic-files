@@ -143,6 +143,10 @@ async fn close_notification(notification: Arc<std::sync::Mutex<notify_rust::Noti
 /// the dialog that says it.
 #[cfg(feature = "notify")]
 async fn notify_failure(summary: String, body: String) {
+    // A test must not show a notification on the desktop that runs it.
+    if cfg!(test) {
+        return;
+    }
     let shown = tokio::task::spawn_blocking(move || {
         notify_rust::Notification::new()
             .summary(&summary)
@@ -1078,6 +1082,29 @@ impl DialogPages {
             self.pages[0] = page;
         }
     }
+
+    /// Takes out each page that `take` turns into a value, keeping the others in their order,
+    /// with the task that hides the dialogs when none is left.
+    #[must_use]
+    pub fn take_with<T>(
+        &mut self,
+        mut take: impl FnMut(DialogPage) -> Result<T, DialogPage>,
+    ) -> (Vec<T>, Task<Message>) {
+        let had_pages = !self.pages.is_empty();
+        let mut taken = Vec::new();
+        for page in std::mem::take(&mut self.pages) {
+            match take(page) {
+                Ok(value) => taken.push(value),
+                Err(page) => self.pages.push_back(page),
+            }
+        }
+        let task = if had_pages && self.pages.is_empty() {
+            Task::done(cosmic::Action::App(Message::DesktopDialogs(false)))
+        } else {
+            Task::none()
+        };
+        (taken, task)
+    }
 }
 
 pub struct FavoriteIndex(usize);
@@ -1952,7 +1979,7 @@ impl App {
     }
 
     /// The held Undo toasts, once no dialog is left to hide them. Every place that closes the front
-    /// dialog calls this, so a new one must too.
+    /// dialog while the window is open calls this, so a new one must too.
     fn held_undo_toasts(&mut self) -> Vec<Task<Message>> {
         if self.dialog_pages.front().is_some() {
             return Vec::new();
@@ -2037,6 +2064,10 @@ impl App {
                             tasks.push(self.rescan_operation_selection(selection.clone()));
                         }
                         OperationErrorType::PasswordRequired => {
+                            tasks.extend(self.notify_while_closed(
+                                fl!("extract-password-required"),
+                                fl!("notification-password-required"),
+                            ));
                             tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                                 id,
                                 password: String::new(),
@@ -2053,16 +2084,9 @@ impl App {
         }
         if !failed.is_empty() {
             // With the window closed no dialog is seen, so a notification says what failed.
-            #[cfg(feature = "notify")]
-            if matches!(self.mode, Mode::App) && self.core.main_window_id().is_none() {
-                self.failure_notices_pending += 1;
-                let summary = failed_operations_title(&self.failed_operations, &failed);
-                let body = failed_operations_text(&self.failed_operations, &failed);
-                tasks.push(Task::future(async move {
-                    notify_failure(summary, body).await;
-                    cosmic::action::app(Message::FailureNotified)
-                }));
-            }
+            let summary = failed_operations_title(&self.failed_operations, &failed);
+            let body = failed_operations_text(&self.failed_operations, &failed);
+            tasks.extend(self.notify_while_closed(summary, body));
             tasks.push(
                 self.dialog_pages
                     .push_back(DialogPage::FailedOperations(failed)),
@@ -2678,6 +2702,51 @@ impl App {
         {
             false
         }
+    }
+
+    /// A notification that says what a user who closed the window cannot see in a dialog, which
+    /// the exit waits for to be sent. None while a window is open, on the desktop, and without
+    /// notifications.
+    fn notify_while_closed(&mut self, summary: String, body: String) -> Option<Task<Message>> {
+        #[cfg(feature = "notify")]
+        if matches!(self.mode, Mode::App) && self.core.main_window_id().is_none() {
+            self.failure_notices_pending += 1;
+            return Some(Task::future(async move {
+                notify_failure(summary, body).await;
+                cosmic::action::app(Message::FailureNotified)
+            }));
+        }
+        #[cfg(not(feature = "notify"))]
+        let _ = (summary, body);
+        None
+    }
+
+    /// The task that answers Cancel to the operation that asked `page`, or `page` back when it
+    /// asks an operation nothing.
+    fn cancel_question(page: DialogPage) -> Result<Task<Message>, DialogPage> {
+        match page {
+            DialogPage::Replace { tx, .. } => Ok(Task::future(async move {
+                let _ = tx.send(ReplaceResult::Cancel).await;
+                cosmic::action::none()
+            })),
+            DialogPage::ItemError { tx, .. } => Ok(Task::future(async move {
+                let _ = tx.send(ErrorResolution::Cancel).await;
+                cosmic::action::none()
+            })),
+            other => Err(other),
+        }
+    }
+
+    /// Runs `answers`, which cancel questions nobody can see, with a notification that says why.
+    fn cancel_unseen(&mut self, answers: Vec<Task<Message>>) -> Task<Message> {
+        if answers.is_empty() {
+            return Task::none();
+        }
+        let notice = self.notify_while_closed(
+            fl!("notification-cancelled-title"),
+            fl!("notification-cancelled"),
+        );
+        Task::batch(answers.into_iter().chain(notice))
     }
 
     /// Whether a failure notification is still being sent, which the exit waits for.
@@ -4081,6 +4150,14 @@ impl Application for App {
                 }
             }
             Message::DialogPush(dialog_page, focused_id) => {
+                // With the window closed nobody can answer a question, so the operation that asks
+                // is told to cancel.
+                if matches!(self.mode, Mode::App) && self.core.main_window_id().is_none() {
+                    return match Self::cancel_question(dialog_page) {
+                        Ok(answer) => self.cancel_unseen(vec![answer]),
+                        Err(dialog_page) => self.push_dialog(dialog_page, focused_id),
+                    };
+                }
                 return self.push_dialog(dialog_page, focused_id);
             }
             Message::DialogUpdate(dialog_page) => {
@@ -5741,8 +5818,12 @@ impl Application for App {
                     if !self.pending_operations.is_empty() {
                         self.ask_for_notification();
                     }
+                    // A question still waiting closes with the window, which nobody can answer.
+                    let (answers, hide) = self.dialog_pages.take_with(Self::cancel_question);
                     return Task::batch([
                         window::close(window_id),
+                        hide,
+                        self.cancel_unseen(answers),
                         Task::future(async move { cosmic::action::app(Message::MaybeExit) }),
                     ]);
                 }
@@ -9245,6 +9326,187 @@ mod tests {
             cancelled.failure_notices_pending, 0,
             "the user cancelled it"
         );
+        Ok(())
+    }
+
+    /// Pushes the question `page` and returns the answer the operation that asked it has been
+    /// given once every action of the push has run, if any.
+    async fn answer_to_question<A: Send + 'static>(
+        app: &mut super::App,
+        page: super::DialogPage,
+        mut rx: tokio::sync::mpsc::Receiver<A>,
+    ) -> Option<A> {
+        use cosmic::Application;
+        run_to_end(app.update(super::Message::DialogPush(page, None))).await;
+        rx.try_recv().ok()
+    }
+
+    // A question that an operation asks while the window is closed is answered with Cancel at once,
+    // so the operation ends instead of waiting for an answer nobody can give, and the app can exit.
+    #[tokio::test]
+    async fn a_question_asked_with_the_window_closed_is_answered_with_cancel() -> std::io::Result<()>
+    {
+        let dir = tempfile::TempDir::new()?;
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"a")?;
+        let item = || {
+            Box::new(
+                crate::item::item_from_path(&file, crate::config::IconSizes::default()).unwrap(),
+            )
+        };
+
+        let mut app = test_app(&dir);
+        app.core.set_main_window_id(None);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let replace = super::DialogPage::Replace {
+            from: item(),
+            to: item(),
+            multiple: false,
+            keep_both: false,
+            apply_to_all: false,
+            conflict_count: 1,
+            tx,
+        };
+        assert!(matches!(
+            answer_to_question(&mut app, replace, rx).await,
+            Some(crate::operation::ReplaceResult::Cancel)
+        ));
+        assert!(app.dialog_pages.front().is_none(), "a dialog nobody sees");
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let item_error = super::DialogPage::ItemError {
+            failure: ItemFailure::new(&file, &file, "busy".to_string()),
+            apply_to_all: false,
+            tx,
+        };
+        assert!(matches!(
+            answer_to_question(&mut app, item_error, rx).await,
+            Some(ErrorResolution::Cancel)
+        ));
+        assert!(app.dialog_pages.front().is_none(), "a dialog nobody sees");
+        #[cfg(feature = "notify")]
+        assert_eq!(app.failure_notices_pending, 2, "nothing says why it ended");
+        Ok(())
+    }
+
+    // With the window open, or on the desktop, the question is shown and waits for its answer.
+    #[tokio::test]
+    async fn a_question_asked_where_it_can_be_seen_waits_for_its_answer() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"a")?;
+        for desktop in [false, true] {
+            let mut app = test_app(&dir);
+            if desktop {
+                app.mode = super::Mode::Desktop;
+                app.core.set_main_window_id(None);
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let item_error = super::DialogPage::ItemError {
+                failure: ItemFailure::new(&file, &file, "busy".to_string()),
+                apply_to_all: false,
+                tx,
+            };
+            let answer = answer_to_question(&mut app, item_error, rx).await;
+            assert!(answer.is_none(), "answered unasked, desktop: {desktop}");
+            assert!(
+                matches!(
+                    app.dialog_pages.front(),
+                    Some(super::DialogPage::ItemError { .. })
+                ),
+                "not shown, desktop: {desktop}"
+            );
+        }
+        Ok(())
+    }
+
+    // A question still waiting when the window closes can no longer be seen, so it is answered with
+    // Cancel whether it is shown or queued, one notification says why, and a dialog that asks
+    // nothing stays.
+    #[tokio::test]
+    async fn a_question_waiting_when_the_window_closes_is_answered_with_cancel()
+    -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"a")?;
+        let item = || {
+            Box::new(
+                crate::item::item_from_path(&file, crate::config::IconSizes::default()).unwrap(),
+            )
+        };
+        let mut app = test_app(&dir);
+        let (tx, mut shown) = tokio::sync::mpsc::channel(1);
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::Replace {
+                from: item(),
+                to: item(),
+                multiple: false,
+                keep_both: false,
+                apply_to_all: false,
+                conflict_count: 1,
+                tx,
+            },
+            None,
+        ));
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::EmptyTrash,
+            None,
+        ));
+        let mut queued = open_item_error_dialog(&mut app);
+
+        run_to_end(app.update(super::Message::WindowClose)).await;
+
+        assert_eq!(
+            shown.try_recv(),
+            Ok(crate::operation::ReplaceResult::Cancel)
+        );
+        assert_eq!(queued.try_recv(), Ok(ErrorResolution::Cancel));
+        assert!(
+            matches!(
+                app.dialog_pages.front(),
+                Some(super::DialogPage::EmptyTrash)
+            ),
+            "a dialog that asks nothing was closed"
+        );
+        #[cfg(feature = "notify")]
+        assert_eq!(
+            app.failure_notices_pending, 1,
+            "not one notice says why they ended"
+        );
+        Ok(())
+    }
+
+    // An extract that needs a password while the window is closed says so in a notification, since
+    // its dialog cannot be seen.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn a_password_needed_with_the_window_closed_is_notified() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.core.set_main_window_id(None);
+        app.pending_operations.insert(
+            7,
+            (
+                Operation::Extract {
+                    paths: Box::new([PathBuf::from("/a.zip")]),
+                    to: PathBuf::from("/"),
+                    password: None,
+                },
+                Controller::default(),
+            ),
+        );
+
+        let _ = app.update(super::Message::PendingError(
+            7,
+            OperationError {
+                kind: OperationErrorType::PasswordRequired,
+            },
+        ));
+
+        assert_eq!(app.failure_notices_pending, 1);
+        assert!(!app.exit_ready());
         Ok(())
     }
 
