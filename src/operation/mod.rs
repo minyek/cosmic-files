@@ -126,13 +126,92 @@ async fn rename_noreplace(from: PathBuf, to: PathBuf) -> io::Result<()> {
 
 /// Renames `from` to `to` so that nothing already at `to` is replaced, also when it appeared
 /// after the caller looked: a refusal because `to` is taken is an error, so the caller moves the
-/// item by the path that asks. On a filesystem that cannot refuse to replace, it renames plainly,
-/// since moving item by item there would walk a folder entry by entry.
+/// item by the path that asks. On a filesystem that cannot refuse to replace, it takes the name
+/// first and renames over what it took, since moving item by item there would walk a folder entry
+/// by entry.
 async fn rename_noreplace_where_supported(from: &Path, to: &Path) -> io::Result<()> {
     match rename_noreplace(from.to_path_buf(), to.to_path_buf()).await {
-        Err(err) if rename_noreplace_unsupported(&err) => compio::fs::rename(from, to).await,
+        Err(err) if rename_noreplace_unsupported(&err) => {
+            rename_over_reservation(from.to_path_buf(), to.to_path_buf()).await
+        }
         result => result,
     }
+}
+
+/// Renames `from` to `to` after creating `to` empty, as a folder for a folder and as a file for
+/// anything else. Creating it fails when the name is taken, so an entry that another program put
+/// at the name before then is not replaced. In the instant before the rename, a file that it
+/// writes into the reservation, or a file or empty folder that it renames onto it, is replaced;
+/// where renaming a folder onto a folder merges them file by file, as on an rclone mount, so is a
+/// file that it creates in the reserved folder before the merge reaches that name. The
+/// reservation is removed again when the rename fails.
+async fn rename_over_reservation(from: PathBuf, to: PathBuf) -> io::Result<()> {
+    compio::runtime::spawn_blocking(move || {
+        let is_folder = fs::symlink_metadata(&from)?.is_dir();
+        let reservation = reserve_name(&to, is_folder)?;
+        rename_over(&from, &to, &reservation)
+    })
+    .await
+    .map_err(|err| io::Error::other(format!("compio task failed while renaming: {err}")))?
+}
+
+/// Creates `to` empty, as a folder or as a file, and returns what it created; a taken name is an
+/// error.
+fn reserve_name(to: &Path, is_folder: bool) -> io::Result<fs::Metadata> {
+    let reserved = if is_folder {
+        fs::create_dir(to).and_then(|()| fs::symlink_metadata(to))
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)
+            .and_then(|file| file.metadata())
+    };
+    reserved.map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            already_exists_error(to)
+        } else {
+            err
+        }
+    })
+}
+
+/// Renames `from` over the reservation at `to`. When the rename fails, the reservation is removed
+/// only while it is still empty, so that a file another program wrote into it, or a folder it
+/// filled, stays, and only while its inode number is still the one created: an empty entry that
+/// another program put at the name stays too, except where inode numbers follow the path, as on
+/// an rclone mount.
+fn rename_over(from: &Path, to: &Path, reservation: &fs::Metadata) -> io::Result<()> {
+    fs::rename(from, to).inspect_err(|_| {
+        let Ok(now) = fs::symlink_metadata(to) else {
+            return;
+        };
+        if !same_entry(&now, reservation) {
+            return;
+        }
+        // A folder that another program filled is not empty, so removing it fails.
+        _ = if now.is_dir() {
+            fs::remove_dir(to)
+        } else if now.len() == 0 {
+            fs::remove_file(to)
+        } else {
+            Ok(())
+        };
+    })
+}
+
+/// Whether two reads of metadata are of one entry, by device and inode number.
+#[cfg(unix)]
+fn same_entry(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// Off unix only the kind of entry is compared, so an empty entry of the same kind that another
+/// program put at the name passes for the reservation.
+#[cfg(not(unix))]
+fn same_entry(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.file_type() == b.file_type()
 }
 
 /// Whether renameat2 refused the no-replace flag rather than the rename: NFS, 9p, CephFS and FUSE
@@ -462,8 +541,7 @@ async fn copy_or_move(
                     .then(|(from, to)| async move {
                         //TODO: show replace dialog here?
                         // A taken name goes to the path that asks without a rename, which would
-                        // replace it where the filesystem cannot refuse, and would report a path
-                        // moved onto itself as renamed.
+                        // report a path moved onto itself as renamed.
                         if name_is_taken(&to) {
                             return ControlFlow::Continue((from, to));
                         }
@@ -1623,6 +1701,8 @@ fn operation_error_from_join(err: JoinError) -> OperationError {
 mod tests {
     use std::fs::{self, File};
     use std::io::{self, Write};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use cosmic::iced::futures::channel::mpsc;
@@ -1637,7 +1717,7 @@ mod tests {
     use super::{
         Controller, JoinError, Operation, OperationError, OperationErrorType, OperationSelection,
         ReplaceResult, ask_through, operation_error_from_join, rename_noreplace_unsupported,
-        rename_noreplace_where_supported, restored_selection, run_items,
+        rename_noreplace_where_supported, rename_over, reserve_name, restored_selection, run_items,
     };
     use crate::app::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, empty_fs, filter_dirs, filter_files,
@@ -2046,8 +2126,117 @@ mod tests {
         Ok(())
     }
 
+    // Where the filesystem cannot refuse to replace, a rename of a move still never replaces an
+    // entry that holds the name, a file or a folder, and a rename that fails leaves no empty entry
+    // at the name behind.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_fallback_rename_never_replaces_a_name_that_is_taken() -> io::Result<()> {
+        if let Some(dir) = super::test_faults::child_directory() {
+            super::test_faults::assert_rename_fault();
+
+            let (from, to) = (dir.join("file-from"), dir.join("file-to"));
+            fs::write(&from, b"new")?;
+            fs::write(&to, b"old")?;
+            let err = rename_noreplace_where_supported(&from, &to)
+                .await
+                .expect_err("a taken file is not replaced");
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&to)?, b"old");
+            assert_eq!(fs::read(&from)?, b"new");
+
+            let (from, to) = (dir.join("folder-from"), dir.join("folder-to"));
+            fs::create_dir(&from)?;
+            fs::create_dir(&to)?;
+            let err = rename_noreplace_where_supported(&from, &to)
+                .await
+                .expect_err("a taken empty folder is not replaced");
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert!(from.is_dir() && to.is_dir());
+
+            // A folder renames onto a free name whole, with what it holds.
+            let (from, to) = (dir.join("whole-from"), dir.join("whole-to"));
+            fs::create_dir(&from)?;
+            fs::write(from.join("inner"), b"inner")?;
+            rename_noreplace_where_supported(&from, &to).await?;
+            assert!(!from.exists());
+            assert_eq!(fs::read(to.join("inner"))?, b"inner");
+
+            // A rename that fails after the name was taken gives it back.
+            let locked = dir.join("locked");
+            fs::create_dir(&locked)?;
+            fs::write(locked.join("stuck"), b"stuck")?;
+            let free = dir.join("free-name");
+            let mode = fs::metadata(&locked)?.permissions();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555))?;
+            let result = rename_noreplace_where_supported(&locked.join("stuck"), &free).await;
+            fs::set_permissions(&locked, mode)?;
+            // A superuser can rename out of it, so only a failure is checked.
+            if result.is_err() {
+                assert!(!free.exists(), "the reservation stayed at the name");
+                assert_eq!(fs::read(locked.join("stuck"))?, b"stuck");
+            }
+            return Ok(());
+        }
+
+        let root = empty_fs()?;
+        super::test_faults::run_child(
+            "a_fallback_rename_never_replaces_a_name_that_is_taken",
+            root.path(),
+            super::test_faults::Fault::RenameError(libc::EINVAL),
+        )
+    }
+
+    // A rename over a reservation that fails gives the name back, but keeps what another program
+    // made of it meanwhile: a reservation that it wrote into, or an entry that it put at the name.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rename_removes_only_the_untouched_reservation() -> io::Result<()> {
+        let root = empty_fs()?;
+        let missing = root.path().join("missing");
+
+        let untouched = root.path().join("untouched");
+        let reservation = reserve_name(&untouched, false)?;
+        rename_over(&missing, &untouched, &reservation).expect_err("the source is missing");
+        assert!(!untouched.exists(), "the reserved file stayed at the name");
+
+        let folder = root.path().join("folder");
+        let reservation = reserve_name(&folder, true)?;
+        rename_over(&missing, &folder, &reservation).expect_err("the source is missing");
+        assert!(!folder.exists(), "the reserved folder stayed at the name");
+
+        let written = root.path().join("written");
+        let reservation = reserve_name(&written, false)?;
+        fs::write(&written, b"theirs")?;
+        rename_over(&missing, &written, &reservation).expect_err("the source is missing");
+        assert_eq!(fs::read(&written)?, b"theirs");
+
+        let replaced = root.path().join("replaced");
+        let reservation = reserve_name(&replaced, false)?;
+        let theirs = root.path().join("theirs");
+        File::create(&theirs)?;
+        fs::rename(&theirs, &replaced)?;
+        rename_over(&missing, &replaced, &reservation).expect_err("the source is missing");
+        assert!(
+            replaced.exists(),
+            "an empty file that another program put at the name was removed"
+        );
+
+        let their_folder = root.path().join("their-folder");
+        let reservation = reserve_name(&their_folder, true)?;
+        let theirs = root.path().join("theirs-empty");
+        fs::create_dir(&theirs)?;
+        fs::rename(&theirs, &their_folder)?;
+        rename_over(&missing, &their_folder, &reservation).expect_err("the source is missing");
+        assert!(
+            their_folder.is_dir(),
+            "an empty folder that another program put at the name was removed"
+        );
+        Ok(())
+    }
+
     // Off Linux, renaming without replacing reports Unsupported, which must count as a filesystem
-    // that cannot refuse to replace, so that the rename falls back to a plain one.
+    // that cannot refuse to replace, so that the rename takes the name before renaming over it.
     #[test]
     fn an_unsupported_error_counts_as_noreplace_unsupported() {
         assert!(rename_noreplace_unsupported(&io::Error::from(
