@@ -120,6 +120,7 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 - When the Trash cannot take an item, the dialog for a delete also offers to delete it permanently. ([#77](https://github.com/minyek/cosmic-files/issues/77))
 - Emptying the Trash asks whether to retry, skip or cancel when an item cannot be deleted, carries on with the rest, and ends by listing each item it skipped with its error, with a button to try those again. ([#70](https://github.com/minyek/cosmic-files/issues/70))
 - The dialog for an operation that failed names the operation and the error in plain words, with a localized title, and offers Retry. ([#71](https://github.com/minyek/cosmic-files/issues/71))
+- Restoring an item whose original place is already taken asks whether to replace what is there (a file, a link or a whole folder), keep both under a new name, or skip it, with Apply to all, instead of failing; a restore that fails after Replace gives back what was there. ([#78](https://github.com/minyek/cosmic-files/issues/78))
 
 #### Performance
 
