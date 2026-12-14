@@ -96,6 +96,7 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 - An unused tab helper is removed. ([#61](https://github.com/minyek/cosmic-files/issues/61))
 - Copying or moving onto a name that is already a symbolic link asks whether to replace it, as it does for a file; a duplicate skips a name that a broken symbolic link holds; and a failed copy no longer deletes a symbolic link or other item it did not create. ([#64](https://github.com/minyek/cosmic-files/issues/64))
 - Cancelling the Replace dialog during a copy or move ends it as cancelled instead of completed. ([#65](https://github.com/minyek/cosmic-files/issues/65))
+- A copy that runs through gio (a phone or other gvfs location) is shown as not pausable instead of appearing paused while it carries on, and a failure of gio's copy thread fails that copy instead of crashing the file operations. ([#58](https://github.com/minyek/cosmic-files/issues/58))
 
 ### New features and improvements
 
