@@ -168,7 +168,9 @@ fn failed_operations_text<C, E: fmt::Display>(
 fn skipped_items(err: &OperationError) -> Option<&[ItemFailure]> {
     match &err.kind {
         OperationErrorType::Skipped { failures, .. } => Some(failures),
-        OperationErrorType::Generic(_) | OperationErrorType::PasswordRequired => None,
+        OperationErrorType::Generic(_)
+        | OperationErrorType::PasswordRequired
+        | OperationErrorType::Cancelled { .. } => None,
     }
 }
 
@@ -1797,10 +1799,16 @@ impl App {
         let mut failed = Vec::new();
         for (id, err) in errors.into_iter() {
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
+                // What a cancelled move removed has left its place, as after a success.
+                if let (OperationErrorType::Cancelled { selection }, Operation::Move { to, .. }) =
+                    (&err.kind, &op)
+                {
+                    tasks.push(self.follow_moved_favorites(&selection.moved, to));
+                }
                 // Only show dialog if not cancelled
                 if !controller.is_cancelled() {
                     match &err.kind {
-                        OperationErrorType::Generic(_) => {
+                        OperationErrorType::Generic(_) | OperationErrorType::Cancelled { .. } => {
                             failed.push(id);
                         }
                         // What did move or copy is shown as a success would show it.
@@ -8810,6 +8818,56 @@ mod tests {
                 crate::config::Favorite::Path(PathBuf::from("/src/kept")),
             ]
         );
+        Ok(())
+    }
+
+    // A move cancelled after it removed a source points the favorites under that source at its
+    // new place, leaves those of a source it left unrun where they are, and shows no dialog.
+    #[tokio::test]
+    async fn a_cancelled_move_follows_only_the_favorites_of_the_sources_it_removed()
+    -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.config.favorites = vec![
+            crate::config::Favorite::Path(PathBuf::from("/src/moved/inner")),
+            crate::config::Favorite::Path(PathBuf::from("/src/unrun")),
+        ];
+        let id = 7;
+        let controller = Controller::default();
+        app.pending_operations.insert(
+            id,
+            (
+                Operation::Move {
+                    paths: ["/src/moved", "/src/unrun"].map(PathBuf::from).into(),
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: false,
+                },
+                controller.clone(),
+            ),
+        );
+        controller.cancel();
+
+        let _ = app.update(super::Message::PendingError(
+            id,
+            OperationError {
+                kind: OperationErrorType::Cancelled {
+                    selection: OperationSelection {
+                        moved: vec![PathBuf::from("/src/moved")],
+                        ..OperationSelection::default()
+                    },
+                },
+            },
+        ));
+
+        assert_eq!(
+            app.config.favorites,
+            [
+                crate::config::Favorite::Path(PathBuf::from("/dst/moved/inner")),
+                crate::config::Favorite::Path(PathBuf::from("/src/unrun")),
+            ]
+        );
+        assert!(app.dialog_pages.front().is_none());
         Ok(())
     }
 
