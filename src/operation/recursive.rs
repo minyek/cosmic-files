@@ -801,6 +801,13 @@ impl Op {
         ctx: &mut Context,
         mut progress: Progress,
     ) -> Result<(), GioCopyError> {
+        // gio carries the transfer out in its own worker, which cannot be held, so a pause
+        // is refused while it runs and one that arrived first is waited out before it starts.
+        let _unpausable = Unpausable::new(&ctx.controller);
+        ctx.controller.check().await.map_err(|state| {
+            GioCopyError::Controller(OperationError::from_state(state, &ctx.controller))
+        })?;
+
         _ = compio::fs::remove_file(&self.to).await;
 
         let from = gio::File::for_path(&self.from);
@@ -872,13 +879,14 @@ impl Op {
                     }
                 }
 
-                result = rx => return result.unwrap(),
+                result = rx => return copy_outcome(result),
 
                 _ = task => (),
 
                 _ = until_paused.fuse() => {
-                    // Pauses an active copy while the controller state is paused; a cancel or
-                    // failure during the pause ends the copy.
+                    // Holds gio's result, not its transfer, while paused, for a pause that
+                    // bypassed the pausable flag; a cancel or failure during the pause ends
+                    // the copy.
                     _ = pause_tx.send(true);
                     let resumed = ctx.controller.check().await;
                     _ = pause_tx.send(false);
@@ -892,6 +900,39 @@ impl Op {
             }
         }
     }
+}
+
+/// Refuses pauses on a controller while it lives.
+#[cfg(feature = "gvfs")]
+struct Unpausable<'a>(&'a Controller);
+
+#[cfg(feature = "gvfs")]
+impl<'a> Unpausable<'a> {
+    fn new(controller: &'a Controller) -> Self {
+        controller.set_pausable(false);
+        Self(controller)
+    }
+}
+
+#[cfg(feature = "gvfs")]
+impl Drop for Unpausable<'_> {
+    fn drop(&mut self) {
+        self.0.set_pausable(true);
+    }
+}
+
+/// The end of a gio copy: what the glib thread sent, or an error when that thread ended without
+/// sending anything, as it does when it panics.
+#[cfg(feature = "gvfs")]
+fn copy_outcome(
+    received: Result<Result<(), GioCopyError>, tokio::sync::oneshot::error::RecvError>,
+) -> Result<(), GioCopyError> {
+    received.unwrap_or_else(|_| {
+        Err(GioCopyError::GLib(glib::Error::new(
+            gio::IOErrorEnum::Failed,
+            "the copy thread ended without a result",
+        )))
+    })
 }
 
 /// Drives `copy` (and `progress` beside it) until the copy finishes, holding it off while `pause`
@@ -940,10 +981,58 @@ mod tests {
     use std::pin::{Pin, pin};
     use std::task::{Context, Poll};
 
+    use cosmic::iced::futures::executor::block_on;
     use cosmic::iced::futures::future::pending;
     use cosmic::iced::futures::task::noop_waker;
 
-    use super::run_pausable;
+    use std::cell::Cell;
+    use std::fs;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use test_log::test;
+
+    use super::{
+        Context as CopyContext, Controller, GioCopyError, Op, OpKind, Progress, Skip, copy_outcome,
+        run_pausable,
+    };
+
+    /// The only op of a copy of `from` to `to`, with nothing skipped, and its progress.
+    fn single_copy(from: &Path, to: &Path) -> (Op, Progress) {
+        let op = Op {
+            kind: OpKind::Copy,
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            skipped: Rc::new(Skip {
+                normal: Cell::new(false),
+                cleanup: Cell::new(false),
+            }),
+            is_cleanup: false,
+            to_created: false,
+        };
+        let progress = Progress {
+            current_ops: 0,
+            total_ops: 1,
+            current_bytes: 0,
+            total_bytes: None,
+        };
+        (op, progress)
+    }
+
+    /// Lets the other tasks of the runtime run once.
+    async fn yield_once() {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+    }
 
     fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
         let waker = noop_waker();
@@ -999,5 +1088,95 @@ mod tests {
         drop(pause_tx);
 
         assert_eq!(poll_once(run.as_mut()), Poll::Ready(None));
+    }
+
+    // A thread that ends without sending a result, as a panic does, fails that copy.
+    #[test]
+    fn a_glib_thread_that_sends_nothing_fails_the_copy() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), GioCopyError>>();
+        drop(tx);
+
+        let outcome = copy_outcome(block_on(rx));
+
+        assert!(matches!(outcome, Err(GioCopyError::GLib(_))));
+    }
+
+    #[test]
+    fn a_result_the_thread_sent_is_passed_on() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Ok(())).expect("the receiver is waiting");
+
+        assert!(copy_outcome(block_on(rx)).is_ok());
+    }
+
+    // gio carries the transfer out where a pause cannot reach it, so a pause during it is refused
+    // instead of shown while the transfer runs on.
+    #[test(compio::test)]
+    async fn a_pause_is_refused_while_gio_copies() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::write(&from, vec![7u8; 16 << 20])?;
+        let controller = Controller::default();
+        let mut ctx = CopyContext::new(controller.clone());
+        let (op, progress) = single_copy(&from, &to);
+        let copying = Cell::new(true);
+        let refused = Cell::new(0);
+        let accepted = Cell::new(false);
+
+        let copy = async {
+            let result = op.gio_file_copy(&mut ctx, progress).await;
+            copying.set(false);
+            result
+        };
+        let pauser = async {
+            while copying.get() {
+                // The join polls the copy first, and the copy refuses pauses until it returns,
+                // so every attempt lands while it runs.
+                controller.pause();
+                if controller.is_paused() {
+                    accepted.set(true);
+                    controller.unpause();
+                } else {
+                    refused.set(refused.get() + 1);
+                }
+                yield_once().await;
+            }
+        };
+        let (result, ()) = cosmic::iced::futures::future::join(copy, pauser).await;
+
+        result.expect("the copy succeeds");
+        assert!(refused.get() > 0, "no pause was tried during the copy");
+        assert!(!accepted.get(), "a pause was accepted during the copy");
+        assert!(controller.is_pausable(), "the copy left the pause refused");
+        assert!(
+            fs::read(&to)? == fs::read(&from)?,
+            "the copy differs from its source"
+        );
+        Ok(())
+    }
+
+    // A pause made before a gio copy starts holds it before it touches the destination, so a
+    // cancel made during that pause leaves the destination as it was.
+    #[test(compio::test)]
+    async fn a_pause_before_a_gio_copy_holds_it_before_it_starts() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::write(&from, b"new")?;
+        fs::write(&to, b"kept")?;
+        let controller = Controller::default();
+        controller.pause();
+        let mut ctx = CopyContext::new(controller.clone());
+        let (op, progress) = single_copy(&from, &to);
+        let mut copy = pin!(op.gio_file_copy(&mut ctx, progress));
+        assert!(poll_once(copy.as_mut()).is_pending());
+        // It refuses new pauses before it reads the state, so a pause that lands as it starts
+        // is either refused or found by that read.
+        assert!(!controller.is_pausable(), "the copy read the state before refusing pauses");
+
+        controller.cancel();
+
+        assert!(matches!(copy.await, Err(GioCopyError::Controller(_))));
+        assert_eq!(fs::read(&to)?, b"kept");
+        Ok(())
     }
 }

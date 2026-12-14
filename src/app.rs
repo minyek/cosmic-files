@@ -253,6 +253,36 @@ fn classify_events(events: &[DebouncedEvent], dir: &Path) -> ListingChange {
     }
 }
 
+/// What the footer's pause button offers for the pending operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseAllAction {
+    /// Some running operation can pause.
+    Pause,
+    /// Only operations that cannot pause are running, and none is paused.
+    Unavailable,
+    /// No running operation can pause and one is paused, or none is pending.
+    Resume,
+}
+
+fn pause_all_action<'a>(controllers: impl IntoIterator<Item = &'a Controller>) -> PauseAllAction {
+    let (mut pending, mut paused, mut pausable) = (false, false, false);
+    for controller in controllers {
+        pending = true;
+        if controller.is_paused() {
+            paused = true;
+        } else if controller.is_pausable() {
+            pausable = true;
+        }
+    }
+    if pausable {
+        PauseAllAction::Pause
+    } else if paused || !pending {
+        PauseAllAction::Resume
+    } else {
+        PauseAllAction::Unavailable
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Mode {
     App,
@@ -2659,13 +2689,20 @@ impl App {
                             )
                             .into()
                         } else {
+                            let pausable = controller.is_pausable();
                             widget::tooltip(
                                 widget::button::icon(icon::from_name(
                                     "media-playback-pause-symbolic",
                                 ))
-                                .on_press(Message::PendingPause(*id, true))
+                                .on_press_maybe(
+                                    pausable.then_some(Message::PendingPause(*id, true)),
+                                )
                                 .padding(8),
-                                widget::text::body(fl!("pause")),
+                                widget::text::body(if pausable {
+                                    fl!("pause")
+                                } else {
+                                    fl!("pause-unavailable")
+                                }),
                                 widget::tooltip::Position::Top,
                             )
                             .into()
@@ -7118,11 +7155,12 @@ impl Application for App {
         let mut title = String::new();
         let mut total_progress = 0.0;
         let mut count = 0;
-        let mut all_paused = true;
+        let pause_all = pause_all_action(
+            self.pending_operations
+                .values()
+                .map(|(_, controller)| controller),
+        );
         for (op, controller) in self.pending_operations.values() {
-            if !controller.is_paused() {
-                all_paused = false;
-            }
             if op.show_progress_notification() {
                 let progress = controller.progress();
                 if title.is_empty() {
@@ -7168,7 +7206,7 @@ impl Application for App {
         let container = widget::layer_container(widget::column::with_children([
             widget::row::with_children([
                 progress_bar.into(),
-                if all_paused {
+                if pause_all == PauseAllAction::Resume {
                     widget::tooltip(
                         widget::button::icon(icon::from_name("media-playback-start-symbolic"))
                             .on_press(Message::PendingPauseAll(false))
@@ -7178,11 +7216,16 @@ impl Application for App {
                     )
                     .into()
                 } else {
+                    let pausable = pause_all == PauseAllAction::Pause;
                     widget::tooltip(
                         widget::button::icon(icon::from_name("media-playback-pause-symbolic"))
-                            .on_press(Message::PendingPauseAll(true))
+                            .on_press_maybe(pausable.then_some(Message::PendingPauseAll(true)))
                             .padding(8),
-                        widget::text::body(fl!("pause")),
+                        widget::text::body(if pausable {
+                            fl!("pause")
+                        } else {
+                            fl!("pause-all-unavailable")
+                        }),
                         widget::tooltip::Position::Top,
                     )
                     .into()
@@ -8083,9 +8126,9 @@ mod tests {
     };
 
     use super::{
-        ListingChange, MAX_OPERATION_HISTORY, Mime, OpenTargets, Operation, cap_operation_history,
-        classify_events, failed_operation_text, failed_operations_text, failed_operations_title,
-        retry_extract_with_password, retry_skipped,
+        ListingChange, MAX_OPERATION_HISTORY, Mime, OpenTargets, Operation, PauseAllAction,
+        cap_operation_history, classify_events, failed_operation_text, failed_operations_text,
+        failed_operations_title, pause_all_action, retry_extract_with_password, retry_skipped,
     };
     use crate::operation::item_error::{ErrorResolution, ItemFailure};
     use crate::operation::{Controller, OperationError, OperationErrorType, OperationSelection};
@@ -9628,5 +9671,46 @@ mod tests {
             _ => panic!("deleting must classify the selection"),
         }
         Ok(())
+    }
+
+    // The footer's pause button pauses while a running operation can pause.
+    #[test]
+    fn pause_all_pauses_while_a_running_operation_can_pause() {
+        let (running, paused, unpausable) = (
+            Controller::default(),
+            Controller::default(),
+            Controller::default(),
+        );
+        paused.pause();
+        unpausable.set_pausable(false);
+        assert_eq!(
+            pause_all_action([&unpausable, &paused, &running]),
+            PauseAllAction::Pause
+        );
+    }
+
+    // A copy that cannot pause is shown so on the footer, not as a pause that does nothing.
+    #[test]
+    fn pause_all_is_unavailable_while_only_unpausable_work_runs() {
+        let unpausable = Controller::default();
+        unpausable.set_pausable(false);
+        assert_eq!(pause_all_action([&unpausable]), PauseAllAction::Unavailable);
+    }
+
+    // Paused operations stay resumable from the footer beside a copy that cannot pause.
+    #[test]
+    fn pause_all_resumes_once_no_running_operation_can_pause() {
+        let (paused, unpausable) = (Controller::default(), Controller::default());
+        paused.pause();
+        unpausable.set_pausable(false);
+        assert_eq!(
+            pause_all_action([&unpausable, &paused]),
+            PauseAllAction::Resume
+        );
+    }
+
+    #[test]
+    fn pause_all_resumes_with_nothing_pending() {
+        assert_eq!(pause_all_action([]), PauseAllAction::Resume);
     }
 }

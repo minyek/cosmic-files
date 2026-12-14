@@ -41,6 +41,8 @@ operations-running-finished = {$running} {$running ->
     *[other] operations
   } running ({$percent}%), {$finished} finished...
 pause = Pause
+pause-unavailable = This copy cannot be paused
+pause-all-unavailable = Nothing running can be paused
 resume = Resume
 
 # Dialogs

@@ -1,7 +1,7 @@
 use atomic_float::AtomicF32;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
-use std::sync::Arc;
 use std::sync::atomic::{self, AtomicU16};
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
@@ -17,6 +17,10 @@ pub enum ControllerState {
 struct ControllerInner {
     state: AtomicU16,
     progress: AtomicF32,
+    /// Whether the work now running can stop on a pause: a copy that gio carries out cannot.
+    /// A pause holds the lock while it pauses, so work that clears the flag after a pause began
+    /// sees that pause on its next check.
+    pausable: Mutex<bool>,
     notify: Notify,
 }
 
@@ -33,6 +37,7 @@ impl Default for Controller {
             inner: Arc::new(ControllerInner {
                 state: AtomicU16::new(ControllerState::Running.into()),
                 progress: AtomicF32::new(0.0),
+                pausable: Mutex::new(true),
                 notify: Notify::new(),
             }),
         }
@@ -102,10 +107,22 @@ impl Controller {
         matches!(self.state(), ControllerState::Paused)
     }
 
-    /// Pauses a running operation. Any other state is left alone, so a cancel or failure is
-    /// never turned back into a pause that a resume would restart.
+    pub fn is_pausable(&self) -> bool {
+        *self.inner.pausable.lock().unwrap()
+    }
+
+    pub fn set_pausable(&self, pausable: bool) {
+        *self.inner.pausable.lock().unwrap() = pausable;
+    }
+
+    /// Pauses a running operation that can be paused. Any other state is left alone, so a cancel
+    /// or failure is never turned back into a pause that a resume would restart, and work that
+    /// cannot stop is never shown as paused.
     pub fn pause(&self) {
-        let _ = self.transition(ControllerState::Running, ControllerState::Paused);
+        let pausable = self.inner.pausable.lock().unwrap();
+        if *pausable {
+            let _ = self.transition(ControllerState::Running, ControllerState::Paused);
+        }
     }
 
     /// Returns when the state is paused.
@@ -178,7 +195,9 @@ impl Drop for Controller {
 mod tests {
     use std::future::Future;
     use std::pin::{Pin, pin};
-    use std::task::{Context, Poll};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
 
     use cosmic::iced::futures::task::noop_waker;
 
@@ -189,6 +208,24 @@ mod tests {
     fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
         let waker = noop_waker();
         future.poll(&mut Context::from_waker(&waker))
+    }
+
+    #[test]
+    fn pausing_work_that_cannot_stop_is_ignored() {
+        let controller = Controller::default();
+        controller.set_pausable(false);
+        controller.pause();
+        assert_eq!(controller.state(), ControllerState::Running);
+        assert!(!controller.is_paused());
+    }
+
+    #[test]
+    fn pausing_works_again_once_the_work_can_stop() {
+        let controller = Controller::default();
+        controller.set_pausable(false);
+        controller.set_pausable(true);
+        controller.pause();
+        assert!(controller.is_paused());
     }
 
     // The cancel button stays offered next to Pause until the task sees the cancel, so pausing
@@ -295,5 +332,41 @@ mod tests {
         controller.pause();
         controller.unpause();
         assert_eq!(controller.state(), ControllerState::Running);
+    }
+
+    /// When woken, records whether the pausable flag of its controller was locked.
+    struct FlagLockedOnWake {
+        controller: Controller,
+        locked: AtomicBool,
+    }
+
+    impl Wake for FlagLockedOnWake {
+        fn wake(self: Arc<Self>) {
+            let locked = self.controller.inner.pausable.try_lock().is_err();
+            self.locked.store(locked, Ordering::Relaxed);
+        }
+    }
+
+    // A pause keeps the pausable flag locked until it has paused, so work that clears the flag
+    // meanwhile waits for it and then finds the pause on its next check. The waker below runs
+    // as the pause wakes the operation's waiters, after the state has changed.
+    #[test]
+    fn a_pause_keeps_the_pausable_flag_until_it_has_paused() {
+        let controller = Controller::default();
+        let hook = Arc::new(FlagLockedOnWake {
+            controller: controller.clone(),
+            locked: AtomicBool::new(false),
+        });
+        let waker = Waker::from(hook.clone());
+        let mut paused = pin!(controller.until_paused());
+        assert!(paused.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+        controller.pause();
+
+        assert!(controller.is_paused());
+        assert!(
+            hook.locked.load(Ordering::Relaxed),
+            "the flag could change between the pause's check and its pause"
+        );
     }
 }
