@@ -9,10 +9,13 @@
   This replaces the merge-on-sync rule (decision D9(a) of the history rebuild), by the user's
   answer of 2026-11-19; `CLAUDE.md` holds the sync rules.
 - Each fork change is tracked as an issue in `minyek/cosmic-files`, and README.md lists every
-  fix or feature with a link to its issue. A fix found while working on another issue gets an
-  issue of its own (related fixes may share one, as #57 groups five pause and resume fixes), with
-  its cause, fix and tests, its own branch and its own commit on `master`, and its README lines
-  link to that issue. Defects found but not fixed get an open issue too (as #58).
+  fix or feature with a link to its issue. A fix found while working on another issue goes, with
+  its cause, fix and tests, to an open issue of its feature or code area that no branch works yet,
+  as a checklist item, or else to a new issue that groups the cases of its area (as #57 groups five
+  pause and resume fixes), landed by that issue's own branch and commit on `master`, and its README
+  lines link to that issue; a fix the other issue's branch needs, or a security defect, gets an
+  issue of its own (`CLAUDE.md`, One issue per branch and Follow-up issues). Defects found but not
+  fixed go to an open issue too (as #58).
 - History shape (since 2026-11, the history rebuild): `master` is upstream, then one
   self-contained commit per issue, then the fork's records commits (tooling, packaging, evidence,
   docs). 44 of the 50 code commits hold one issue; six hold two to four issues that could not

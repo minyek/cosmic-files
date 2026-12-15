@@ -15,12 +15,14 @@ picker"), so a cherry-pick of any of them takes it too, keeping only its hunks f
 tests: applied whole, it conflicts where another of the six owns the test.
 Keep it that way, so any fix can be cherry-picked onto upstream with only the commits it depends on.
 
-- **One issue per branch.** A fix found along the way gets its own issue (related fixes may share
-  one) and its own branch, landed before the branch that needs it. In this project this replaces
-  the global rule that folds a gate-blocking or related clean-up fix into the current ticket. A
-  boy-scout clean-up stays in the issue's commit only when it is inside the code the issue touches
-  and changes no behaviour; any other clean-up is its own issue. Work in progress never reaches
-  `master`: no change is added and then changed or removed by a later commit of the same branch.
+- **One issue per branch.** A fix found along the way is never folded into this issue: it goes to an
+  issue by Follow-up issues below and lands on that issue's own branch, and one that this branch
+  needs gets an issue of its own (related fixes may share one), landed before this branch. In this
+  project this replaces the global rule that folds a gate-blocking or related clean-up fix into the
+  current ticket. A boy-scout clean-up stays in the issue's commit only when it is inside the code
+  the issue touches and changes no behaviour; any other clean-up is its own issue. Work in progress
+  never reaches `master`: no change is added and then changed or removed by a later commit of the
+  same branch.
 - **Landing replaces `/sqmerge` steps 2, 6 and 7.** Run step 1; in place of steps 2 and 6 restack the
   worktree branch onto `master` by the skill's Landing on fork `main`, never merging `master` into it;
   run steps 3–5; land with
@@ -89,12 +91,19 @@ rule they serve):
   under `### Bug fixes` or `### New features and improvements`, each linked
   `([#N](https://github.com/minyek/cosmic-files/issues/N))`. They land with the fix in the records
   commit. Never add them to `master` before the fix.
-- **Follow-up issues.** Open a fork issue for each defect or sibling case that you find and this
-  issue does not fix; related cases may share one. For a case that the design finds, open the issue
-  before the implementation starts. In each issue that needs this issue's work, write
-  `Builds on minyek/cosmic-files#N`.
-- **Close after landing.** When the issue's commits are on `origin`'s `master`, comment on the issue
-  with the code and records commits and the follow-up issues, then close the issue. The commits are
+- **Follow-up issues.** For each defect or sibling case that you find, that this issue does not fix
+  and that this branch does not need (One issue per branch, above), first look at the other open
+  fork issues that no branch works yet (no worktree or branch exists for it): when one covers the
+  same feature or code area (its fix changes the same files or module, so one change fixes both),
+  add the case to it as a checklist item with its acceptance criteria and tests. Otherwise open a
+  new issue, holding the other cases of its area that you found; a security defect (one that could
+  expose a secret or user data, or let through an action a check should refuse) always gets a new
+  issue. One issue lands as one code commit, so an issue is the unit of a pull request. For a case
+  that the design finds, open or extend the issue before the implementation starts. In each issue
+  that needs this issue's work, write `Builds on minyek/cosmic-files#N`.
+- **Close after landing.** When the issue's commits are on `origin`'s `master`, move each checklist
+  item that they do not fix to an issue by Follow-up issues, comment on the issue with the code and
+  records commits and the issues its follow-up cases went to, then close the issue. The commits are
   there when `scripts/land.sh --push` pushed them, or, after it reported a rejected push, when they
   are landed again (the skill's Landing on fork `main`, step 7).
 
