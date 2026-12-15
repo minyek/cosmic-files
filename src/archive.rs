@@ -360,6 +360,21 @@ fn make_writable_dir_all<T: AsRef<Path>>(
     Ok(())
 }
 
+/// Fails when the entry `relative` in `directory`, or a folder above it, is a link, which can lead
+/// its path outside `directory`.
+fn refuse_through_link(directory: &Path, relative: &Path) -> Result<(), ZipError> {
+    let mut path = directory.to_path_buf();
+    for component in relative.components() {
+        path.push(component);
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(ZipError::InvalidArchive(
+                format!("{} goes through a link", relative.display()).into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Extracts the entry `i` of `archive` into `directory`. The entry's records for the end of the extract
 /// are returned only when it succeeds. `outpath_out` names the file the entry writes once it has
 /// created it, so that a skipped entry removes only a file it wrote.
@@ -391,7 +406,10 @@ fn zip_entry<R: io::Read + io::Seek>(
         .enclosed_name()
         .ok_or(ZipError::InvalidArchive("Invalid file path".into()))?;
 
-    let outpath = directory.join(filepath);
+    let outpath = directory.join(&filepath);
+    // A link among the entries can lead an entry out of the folder, so none is written through one;
+    // a link entry whose name is already a link fails here, as making the link would.
+    refuse_through_link(directory, &filepath)?;
 
     if file.is_dir() {
         make_writable_dir_all(&outpath, target_dirs)?;

@@ -6944,6 +6944,83 @@ mod tests {
         Ok(())
     }
 
+    // A zip entry is never written through a link among the entries: it fails, is asked about, and
+    // what is outside the extracted folder stays as it was. The link is above a file entry, above
+    // one in a folder, at a folder entry's name, at a folder entry's name marked as a link, and at
+    // a file entry's name that the zip writes another way.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_zip_entry_is_never_written_through_a_link_out_of_the_folder() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for case in ["under", "nested", "folder", "folder link", "named"] {
+            let dir = empty_fs()?;
+            let outside = dir.path().join("elsewhere");
+            fs::create_dir(&outside)?;
+            let mine = outside.join("f.txt");
+            fs::write(&mine, b"mine")?;
+            fs::create_dir(dir.path().join("out"))?;
+            let outside_mode = fs::metadata(&outside)?.permissions().mode();
+            let archive_path = dir.path().join("through.zip");
+            {
+                let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path)?);
+                let options = zip::write::SimpleFileOptions::default();
+                let to_outside = outside.to_string_lossy();
+                match case {
+                    "under" => {
+                        archive.add_symlink("link", &to_outside, options)?;
+                        archive.start_file("link/f.txt", options)?;
+                        archive.write_all(b"new")?;
+                    }
+                    "nested" => {
+                        archive.add_directory("a/", options)?;
+                        archive.add_symlink("a/link", &to_outside, options)?;
+                        archive.start_file("a/link/f.txt", options)?;
+                        archive.write_all(b"new")?;
+                    }
+                    "folder" => {
+                        archive.add_symlink("d", &to_outside, options)?;
+                        archive.add_directory("d/", options.unix_permissions(0o500))?;
+                    }
+                    // A name ending in "/" makes a folder entry, whatever its mode says.
+                    "folder link" => {
+                        archive.add_symlink("d", &to_outside, options)?;
+                        archive.add_symlink("d/", "anything", options)?;
+                    }
+                    // "./g" names the path "g".
+                    _ => {
+                        archive.add_symlink("g", mine.to_string_lossy(), options)?;
+                        archive.start_file("./g", options)?;
+                        archive.write_all(b"new")?;
+                    }
+                }
+                archive.finish()?;
+            }
+            let (result, asked) = perform_asking_items(
+                Operation::Extract {
+                    paths: Box::new([archive_path.clone()]),
+                    to: dir.path().join("out"),
+                    password: None,
+                },
+                ErrorResolution::Skip(false),
+            )
+            .await;
+            let skipped = skipped_entries(&result.expect_err(case));
+            assert_eq!(asked, [archive_path], "{case}");
+            assert_eq!(skipped.len(), 1, "{case}: {skipped:?}");
+            assert!(
+                skipped[0].1.contains("goes through a link"),
+                "{case}: {skipped:?}"
+            );
+            assert_eq!(fs::read_to_string(&mine)?, "mine", "{case}");
+            assert_eq!(
+                fs::metadata(&outside)?.permissions().mode(),
+                outside_mode,
+                "{case}"
+            );
+        }
+        Ok(())
+    }
+
     // A skipped entry that a link in the archive leads outside the extracted folder removes
     // nothing there: not a file that stood there (zip), nor one saved there while the question
     // was open (tar).
