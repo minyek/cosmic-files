@@ -5231,6 +5231,66 @@ mod tests {
         Ok(())
     }
 
+    // A link whose target the archive does not hold is made, and does not fail the archive.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn extract_zip_with_a_dangling_symlink() -> Result<(), Box<dyn std::error::Error>> {
+        let fs = tempdir()?;
+        let archive_path = fs.path().join("archive.zip");
+        {
+            let mut archive = zip::ZipWriter::new(File::create(&archive_path)?);
+            let options = zip::write::SimpleFileOptions::default();
+            archive.add_symlink("gone", "missing", options)?;
+            archive.finish()?;
+        }
+        let (tx, _rx) = mpsc::channel(1);
+        Operation::Extract {
+            paths: Box::new([archive_path]),
+            to: fs.path().to_path_buf(),
+            password: None,
+        }
+        .perform(&sync::Mutex::new(tx).into(), Controller::default())
+        .await?;
+        let link = fs.path().join("archive/gone");
+        assert_eq!(fs::read_link(&link)?, Path::new("missing"));
+        Ok(())
+    }
+
+    // A link to a folder in the archive gets its own time, and the folder keeps its own.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn extract_zip_sets_the_time_of_a_link_to_a_folder_on_the_link()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fs = tempdir()?;
+        let archive_path = fs.path().join("archive.zip");
+        {
+            let mut archive = zip::ZipWriter::new(File::create(&archive_path)?);
+            let options = zip::write::SimpleFileOptions::default();
+            let folder_time = zip::DateTime::from_date_and_time(2001, 2, 3, 4, 5, 6)?;
+            let link_time = zip::DateTime::from_date_and_time(2002, 2, 3, 4, 5, 6)?;
+            archive.add_directory("folder/", options.last_modified_time(folder_time))?;
+            archive.add_symlink("link", "folder", options.last_modified_time(link_time))?;
+            archive.finish()?;
+        }
+        let (tx, _rx) = mpsc::channel(1);
+        Operation::Extract {
+            paths: Box::new([archive_path]),
+            to: fs.path().to_path_buf(),
+            password: None,
+        }
+        .perform(&sync::Mutex::new(tx).into(), Controller::default())
+        .await?;
+        let extracted = fs.path().join("archive");
+        let folder = fs::symlink_metadata(extracted.join("folder"))?.modified()?;
+        let link = fs::symlink_metadata(extracted.join("link"))?.modified()?;
+        // A year apart in the same month, so the time zone's offset cancels out.
+        assert_eq!(
+            link.duration_since(folder)?,
+            std::time::Duration::from_secs(365 * 24 * 60 * 60)
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test(compio::test)]
     async fn extract_zip_with_files_and_symlink() -> Result<(), Box<dyn std::error::Error>> {

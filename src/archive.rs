@@ -290,7 +290,10 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     for (path, last_modified) in files_by_last_modified {
         if let Some(modified) = zip_date_time_to_system_time(last_modified) {
             let file_time = filetime::FileTime::from_system_time(modified);
-            filetime::set_file_mtime(&path, file_time)?;
+            // Set the time on the link itself: following it fails on a link whose target is
+            // missing, and changes the time of a target outside the extracted folder.
+            let accessed = filetime::FileTime::from_last_access_time(&fs::symlink_metadata(&path)?);
+            filetime::set_symlink_file_times(&path, accessed, file_time)?;
         }
     }
 
