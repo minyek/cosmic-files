@@ -33,6 +33,8 @@ pub enum ItemAction {
     /// Deleting a trashed item for good; the item itself tells two trashed copies of one path apart.
     DeleteFromTrash(TrashItem),
     Restore(TrashItem),
+    Extract,
+    Compress,
 }
 
 impl ItemAction {
@@ -97,7 +99,7 @@ impl<F> OnError for F where
 /// pause made while the user was asked takes effect before the answer.
 pub async fn answer_item_error(
     controller: &Controller,
-    policy: &mut ErrorPolicy,
+    policy: &ErrorPolicy,
     on_error: &dyn OnError,
     failure: &ItemFailure,
 ) -> Result<Answer, OperationError> {
@@ -133,7 +135,7 @@ pub async fn answer_item_error(
 /// failing one, or in the dialog. A pause holds the next attempt and the next question.
 pub async fn run_item<F, Fut>(
     controller: &Controller,
-    policy: &mut ErrorPolicy,
+    policy: &ErrorPolicy,
     on_error: &dyn OnError,
     action: &ItemAction,
     path: &Path,
@@ -201,19 +203,31 @@ pub fn classify(
     Ok(ItemFailure::new(path, to, error_chain(&*err)))
 }
 
-fn error_chain(err: &dyn Error) -> String {
+/// The error with each of its causes, leaving out a cause whose text the error already ends with,
+/// as an error that shows its source in its own text does.
+pub(crate) fn error_chain(err: &dyn Error) -> String {
     let mut text = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {
-        let _ = write!(text, ": {cause}");
+        let cause_text = cause.to_string();
+        if !text.ends_with(&cause_text) {
+            let _ = write!(text, ": {cause_text}");
+        }
         source = cause.source();
     }
     text
 }
 
-/// What an operation has decided about the items it left behind.
-#[derive(Debug, Default)]
+/// What an operation has decided about the items it left behind. A clone shares the decisions,
+/// so that a step run on another thread asks and records as the operation's own loop does; the
+/// lock is held for one call, never across an await.
+#[derive(Clone, Debug, Default)]
 pub struct ErrorPolicy {
+    state: std::sync::Arc<std::sync::Mutex<PolicyState>>,
+}
+
+#[derive(Debug, Default)]
+struct PolicyState {
     skip_all: bool,
     skipped: Vec<ItemFailure>,
     /// Skipped folders, whose contents are skipped without asking.
@@ -222,45 +236,8 @@ pub struct ErrorPolicy {
     kept: HashSet<PathBuf>,
 }
 
-impl ErrorPolicy {
-    /// Whether Skip with Apply to all was chosen.
-    pub fn skips_all(&self) -> bool {
-        self.skip_all
-    }
-
-    pub fn choose_skip_all(&mut self) {
-        self.skip_all = true;
-    }
-
-    /// Leaves the failed item in place and lists it.
-    pub fn skip(&mut self, failure: ItemFailure) {
-        self.keep_source(&failure.path);
-        self.skipped.push(failure);
-    }
-
-    /// Leaves the failed folder in place with everything under it, and lists the folder alone.
-    pub fn skip_tree(&mut self, failure: ItemFailure) {
-        self.skipped_trees.insert(failure.path.clone());
-        self.skip(failure);
-    }
-
-    /// Leaves a folder in place with everything under it, without listing it: the user chose
-    /// not to replace its destination.
-    pub fn leave_tree(&mut self, path: &Path) {
-        self.skipped_trees.insert(path.to_path_buf());
-        self.keep_source(path);
-    }
-
-    /// Whether `path` is a skipped folder or lies under one.
-    pub fn in_skipped_tree(&self, path: &Path) -> bool {
-        !self.skipped_trees.is_empty()
-            && path
-                .ancestors()
-                .any(|path| self.skipped_trees.contains(path))
-    }
-
-    /// Leaves `source` in place, and with it every folder that holds it.
-    pub fn keep_source(&mut self, source: &Path) {
+impl PolicyState {
+    fn keep_source(&mut self, source: &Path) {
         for path in source.ancestors() {
             // A kept path's folders are already kept.
             if !self.kept.insert(path.to_path_buf()) {
@@ -268,15 +245,67 @@ impl ErrorPolicy {
             }
         }
     }
+}
+
+impl ErrorPolicy {
+    fn state(&self) -> std::sync::MutexGuard<'_, PolicyState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether Skip with Apply to all was chosen.
+    pub fn skips_all(&self) -> bool {
+        self.state().skip_all
+    }
+
+    pub fn choose_skip_all(&self) {
+        self.state().skip_all = true;
+    }
+
+    /// Leaves the failed item in place and lists it.
+    pub fn skip(&self, failure: ItemFailure) {
+        let mut state = self.state();
+        state.keep_source(&failure.path);
+        state.skipped.push(failure);
+    }
+
+    /// Leaves the failed folder in place with everything under it, and lists the folder alone.
+    pub fn skip_tree(&self, failure: ItemFailure) {
+        self.state().skipped_trees.insert(failure.path.clone());
+        self.skip(failure);
+    }
+
+    /// Leaves a folder in place with everything under it, without listing it: the user chose
+    /// not to replace its destination.
+    pub fn leave_tree(&self, path: &Path) {
+        let mut state = self.state();
+        state.skipped_trees.insert(path.to_path_buf());
+        state.keep_source(path);
+    }
+
+    /// Whether `path` is a skipped folder or lies under one.
+    pub fn in_skipped_tree(&self, path: &Path) -> bool {
+        let state = self.state();
+        !state.skipped_trees.is_empty()
+            && path
+                .ancestors()
+                .any(|path| state.skipped_trees.contains(path))
+    }
+
+    /// Leaves `source` in place, and with it every folder that holds it.
+    pub fn keep_source(&self, source: &Path) {
+        self.state().keep_source(source);
+    }
 
     /// Whether `path` is a source left in place or a folder holding one.
     pub fn keeps(&self, path: &Path) -> bool {
-        self.kept.contains(path)
+        self.state().kept.contains(path)
     }
 
     /// The items skipped after a failure, in the order they failed.
     pub fn into_skipped(self) -> Vec<ItemFailure> {
-        self.skipped
+        std::mem::take(&mut self.state().skipped)
     }
 }
 
@@ -339,6 +368,26 @@ pub fn retry_operations(operation: &Operation, failures: &[ItemFailure]) -> Vec<
         }
         Operation::Restore { .. } => {
             retry_trash_items(failures, |items| Operation::Restore { items })
+        }
+        // An archive that was skipped is extracted again; a skipped source of a compress is not
+        // added to the archive that was made without it.
+        Operation::Extract { to, password, .. } => {
+            // An archive is listed once, however many of its entries were skipped.
+            let mut paths: Vec<PathBuf> = Vec::new();
+            for failure in failures {
+                if !paths.contains(&failure.path) {
+                    paths.push(failure.path.clone());
+                }
+            }
+            if paths.is_empty() {
+                Vec::new()
+            } else {
+                vec![Operation::Extract {
+                    paths: paths.into(),
+                    to: to.clone(),
+                    password: password.clone(),
+                }]
+            }
         }
         _ => Vec::new(),
     }

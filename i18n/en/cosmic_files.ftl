@@ -143,6 +143,8 @@ item-error-delete-title = Can't move "{$filename}" to the trash
 item-error-permanently-delete-title = Can't permanently delete "{$filename}"
 item-error-delete-from-trash-title = Can't delete "{$filename}" from the trash
 item-error-restore-title = Can't restore "{$filename}"
+item-error-extract-title = Can't extract "{$filename}"
+item-error-compress-title = Can't compress "{$filename}"
 retry = Retry
 
 ## Set as Executable and Launch Dialog

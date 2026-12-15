@@ -344,6 +344,8 @@ fn item_error_title(action: &ItemAction, filename: &str) -> String {
             fl!("item-error-delete-from-trash-title", filename = filename)
         }
         ItemAction::Restore(_) => fl!("item-error-restore-title", filename = filename),
+        ItemAction::Extract => fl!("item-error-extract-title", filename = filename),
+        ItemAction::Compress => fl!("item-error-compress-title", filename = filename),
     }
 }
 
@@ -9983,6 +9985,14 @@ mod tests {
             (
                 ItemAction::Restore(item),
                 fl!("item-error-restore-title", filename = "doc"),
+            ),
+            (
+                ItemAction::Extract,
+                fl!("item-error-extract-title", filename = "doc"),
+            ),
+            (
+                ItemAction::Compress,
+                fl!("item-error-compress-title", filename = "doc"),
             ),
         ];
 

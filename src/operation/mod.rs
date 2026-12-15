@@ -347,13 +347,36 @@ where
     T: Clone,
     Fut: Future<Output = Result<(), Box<dyn Error>>>,
 {
+    run_items_with(
+        ErrorPolicy::default(),
+        items,
+        controller,
+        on_error,
+        describe,
+        attempt,
+    )
+    .await
+}
+
+/// [`run_items`] under `policy`, which an attempt may share to ask and to list failures of its own.
+async fn run_items_with<T, Fut>(
+    policy: ErrorPolicy,
+    items: Vec<T>,
+    controller: &Controller,
+    on_error: impl OnError,
+    describe: impl Fn(&T) -> (ItemAction, PathBuf),
+    attempt: impl Fn(T, AttemptMode) -> Fut,
+) -> Result<ItemRun<T>, OperationError>
+where
+    T: Clone,
+    Fut: Future<Output = Result<(), Box<dyn Error>>>,
+{
     let total = items.len();
-    let mut policy = ErrorPolicy::default();
     let mut done = Vec::with_capacity(total);
     for (i, item) in items.into_iter().enumerate() {
         controller.set_progress(i as f32 / total as f32);
         let (action, path) = describe(&item);
-        if item_error::run_item(controller, &mut policy, &on_error, &action, &path, |mode| {
+        if item_error::run_item(controller, &policy, &on_error, &action, &path, |mode| {
             attempt(item.clone(), mode)
         })
         .await?
@@ -793,8 +816,37 @@ where
     E: Send + 'static,
     Box<dyn Error>: From<E>,
 {
+    perform_items_with(
+        ErrorPolicy::default(),
+        items,
+        msg_tx,
+        controller,
+        describe,
+        attempt,
+        select,
+    )
+    .await
+}
+
+/// [`perform_items`] under `policy`, which an attempt may share to ask and to list failures of
+/// its own.
+async fn perform_items_with<T, E>(
+    policy: ErrorPolicy,
+    items: Vec<T>,
+    msg_tx: Arc<TokioMutex<Sender<Message>>>,
+    controller: Controller,
+    describe: impl Fn(&T) -> (ItemAction, PathBuf) + Send + 'static,
+    attempt: impl Fn(T, AttemptMode) -> Result<(), E> + Clone + Send + 'static,
+    select: impl FnOnce(Vec<T>) -> OperationSelection + Send + 'static,
+) -> Result<OperationSelection, OperationError>
+where
+    T: Clone + Send + 'static,
+    E: Send + 'static,
+    Box<dyn Error>: From<E>,
+{
     compio::runtime::spawn(async move {
-        let run = run_items(
+        let run = run_items_with(
+            policy,
             items,
             &controller,
             ask_through(msg_tx),
@@ -866,6 +918,180 @@ fn remove_path(path: PathBuf) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "File to delete is not symlink, file or directory",
+        ))
+    }
+}
+
+/// An error of an archive step as the error of its item: a failure the user can skip, which no
+/// longer fails the operation, unless it is a cancel or a missing password, which end it.
+fn item_failure(err: OperationError, controller: &Controller) -> StepError {
+    match err.kind {
+        OperationErrorType::Generic(message) if !controller.is_cancelled() => {
+            if controller.is_failed() {
+                controller.set_state(ControllerState::Running);
+            }
+            StepError::Failed(message)
+        }
+        kind => StepError::Stop(OperationError { kind }),
+    }
+}
+
+/// The error of a step run on a blocking thread, which must be `Send`: a failure of its item, or
+/// a stop of the whole operation.
+enum StepError {
+    Failed(String),
+    Stop(OperationError),
+}
+
+impl From<StepError> for Box<dyn Error> {
+    fn from(err: StepError) -> Self {
+        match err {
+            StepError::Failed(message) => message.into(),
+            StepError::Stop(stop) => Box::new(stop),
+        }
+    }
+}
+
+/// Extracts the archive `path` into a new folder in `to`, remembering the folder in `placed`. A
+/// failed extract leaves no folder behind.
+fn extract_archive(
+    path: &Path,
+    to: &Path,
+    password: &Option<String>,
+    controller: &Controller,
+    placed: &std::sync::Mutex<HashMap<PathBuf, PathBuf>>,
+    policy: &ErrorPolicy,
+    msg_tx: &Arc<TokioMutex<Sender<Message>>>,
+) -> Result<(), StepError> {
+    let Some(file_name) = path.file_name().and_then(|f| f.to_str()) else {
+        return Ok(());
+    };
+    // Without its extension `.zip` is empty, `..zip` is `.` and `...zip` is `..`: `to` itself or
+    // the folder above rather than a new one, so such an archive's folder is named after its
+    // whole name.
+    let stem = get_directory_name(file_name);
+    let folder_name = if is_entry_name(stem) { stem } else { file_name };
+    let new_dir =
+        reserve_folder(to, folder_name).map_err(|err| StepError::Failed(err.to_string()))?;
+    // Each entry that fails asks, on this thread, as the archive itself does. Its skip is listed
+    // only once the archive is extracted: a failed attempt removes its folder and is asked about
+    // as a whole, and a retry asks about its entries again.
+    let ask = ask_through(msg_tx.clone());
+    let mut entry_skips = Vec::new();
+    let mut on_entry_error = |entry: &archive::EntryFailure| {
+        let failure = ItemFailure {
+            action: ItemAction::Extract,
+            path: path.to_path_buf(),
+            to: new_dir.clone(),
+            message: format!("{}: {}", entry.entry, entry.message),
+            removal: false,
+        };
+        match futures::executor::block_on(item_error::answer_item_error(
+            controller, policy, &ask, &failure,
+        ))? {
+            item_error::Answer::Skip => {
+                entry_skips.push(failure);
+                Ok(archive::EntryAnswer::Skip)
+            }
+            item_error::Answer::Retry | item_error::Answer::DeletePermanently => {
+                Ok(archive::EntryAnswer::Retry)
+            }
+        }
+    };
+    let extracted = archive::extract(path, &new_dir, password, controller, &mut on_entry_error);
+    drop(on_entry_error);
+    match extracted {
+        Ok(()) => {
+            for skipped in entry_skips {
+                policy.skip(skipped);
+            }
+            placed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path.to_path_buf(), new_dir);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = remove_path(new_dir);
+            Err(item_failure(err, controller))
+        }
+    }
+}
+
+/// Makes the folder `name` in `to`, or one named as its next free copy while `name` is taken,
+/// and returns it. Making it claims the name, so no other extract picks it meanwhile and a failed
+/// extract removes only the folder it made. It fails for a name that is not one entry of a folder,
+/// and when each of the [`RESERVE_ATTEMPTS`] names it tries is taken.
+fn reserve_folder(to: &Path, name: &str) -> io::Result<PathBuf> {
+    reserve_folder_with(to, name, copy_unique_path)
+}
+
+/// [`reserve_folder`], with `copy` giving the next free copy of a taken name in `to`. A name
+/// that is freed again before its copy is chosen is tried again.
+fn reserve_folder_with(
+    to: &Path,
+    name: &str,
+    copy: impl Fn(&Path, &Path) -> PathBuf,
+) -> io::Result<PathBuf> {
+    if !is_entry_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name:?} is not the name of a folder"),
+        ));
+    }
+    let base = to.join(name);
+    let mut folder = base.clone();
+    for _ in 0..RESERVE_ATTEMPTS {
+        match fs::create_dir(&folder) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                folder = copy(&base, to);
+            }
+            result => return result.map(|()| folder),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+/// How many names a reservation tries before it gives up: a name is only ever taken again by
+/// another program making that very name, so a few tries are all it takes.
+const RESERVE_ATTEMPTS: usize = 100;
+
+/// Whether `name` is one entry of a folder: not empty, `.` or `..`, and without a separator.
+fn is_entry_name(name: &str) -> bool {
+    Path::new(name).file_name() == Some(OsStr::new(name))
+}
+
+/// The sources of a compress and everything under each folder among them, in the order they are
+/// archived.
+fn expand_sources(sources: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = sources.to_vec();
+    for path in sources {
+        if path.is_dir() {
+            // A folder that cannot be read is listed itself, and fails its own check.
+            paths.extend(
+                WalkDir::new(path)
+                    .into_iter()
+                    .skip(1)
+                    .filter_map(Result::ok)
+                    .map(walkdir::DirEntry::into_path),
+            );
+        }
+    }
+    paths
+}
+
+/// Whether `path` can be read into an archive, through a symbolic link as the archive's writer
+/// reads it: a file opens and a folder lists. Neither writer can archive anything else.
+fn check_readable(path: &Path) -> io::Result<()> {
+    let metadata = fs::metadata(path)?;
+    if metadata.is_dir() {
+        fs::read_dir(path).map(drop)
+    } else if metadata.is_file() {
+        fs::File::open(path).map(drop)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{} cannot be archived", path.display()),
         ))
     }
 }
@@ -1328,7 +1554,10 @@ impl OperationError {
     }
 
     pub fn from_err<T: ToString>(err: T, controller: &Controller) -> Self {
-        controller.set_state(ControllerState::Failed);
+        // An error that a cancel caused, such as a read the cancel stopped, leaves it cancelled.
+        if !controller.is_cancelled() {
+            controller.set_state(ControllerState::Failed);
+        }
 
         Self {
             kind: OperationErrorType::Generic(err.to_string()),
@@ -1626,98 +1855,116 @@ impl Operation {
                 password,
             } => {
                 let controller_c = controller.clone();
-                compio::runtime::spawn_blocking(
-                    move || -> Result<OperationSelection, OperationError> {
-                        let controller = controller_c;
-                        let Some(relative_root) = to.parent() else {
-                            return Err(OperationError::from_err(
-                                format!("path {} has no parent directory", to.display()),
-                                &controller,
-                            ));
-                        };
+                let sources = paths;
+                let run = {
+                    let msg_tx = msg_tx.clone();
+                    let controller = controller.clone();
+                    let sources = sources.clone();
+                    compio::runtime::spawn(async move {
+                        run_items(
+                            expand_sources(&sources),
+                            &controller,
+                            ask_through(msg_tx),
+                            |path| (ItemAction::Compress, path.clone()),
+                            |path, _| async move {
+                                compio::runtime::spawn_blocking(move || check_readable(&path))
+                                    .await
+                                    .map_err(join_failure)?
+                                    .map_err(Box::<dyn Error>::from)
+                            },
+                        )
+                        .await
+                    })
+                    .await
+                    .map_err(operation_error_from_join)??
+                };
+                let (paths, failures) = (run.done, run.failures);
+                let selection = if paths.is_empty() && !failures.is_empty() {
+                    OperationSelection::default()
+                } else {
+                    compio::runtime::spawn_blocking(
+                        move || -> Result<OperationSelection, OperationError> {
+                            let controller = controller_c;
+                            let Some(relative_root) = to.parent() else {
+                                return Err(OperationError::from_err(
+                                    format!("path {} has no parent directory", to.display()),
+                                    &controller,
+                                ));
+                            };
 
-                        let op_sel = OperationSelection {
-                            deleted: Vec::new(),
-                            ignored: paths.clone(),
-                            selected: vec![to.clone()],
-                            moved: Vec::new(),
-                        };
+                            let op_sel = OperationSelection {
+                                deleted: Vec::new(),
+                                ignored: sources,
+                                selected: vec![to.clone()],
+                                moved: Vec::new(),
+                            };
 
-                        let mut paths = paths;
-                        for path in &paths.clone() {
-                            if path.is_dir() {
-                                let new_paths_it = WalkDir::new(path).into_iter();
-                                for entry in new_paths_it.skip(1) {
-                                    let entry = entry
-                                        .map_err(|e| OperationError::from_err(e, &controller))?;
-                                    paths.push(entry.into_path());
-                                }
-                            }
-                        }
+                            let mut staged = crate::atomic_file::stage(&to)
+                                .map_err(|e| OperationError::from_err(e, &controller))?;
+                            match archive_type {
+                                ArchiveType::Tgz => {
+                                    let writer = io::BufWriter::new(staged.as_file_mut());
+                                    let encoder = flate2::write::GzEncoder::new(
+                                        writer,
+                                        flate2::Compression::default(),
+                                    );
+                                    let mut archive = tar::Builder::new(encoder);
 
-                        let mut staged = crate::atomic_file::stage(&to)
-                            .map_err(|e| OperationError::from_err(e, &controller))?;
-                        match archive_type {
-                            ArchiveType::Tgz => {
-                                let writer = io::BufWriter::new(staged.as_file_mut());
-                                let encoder = flate2::write::GzEncoder::new(
-                                    writer,
-                                    flate2::Compression::default(),
-                                );
-                                let mut archive = tar::Builder::new(encoder);
+                                    let total_paths = paths.len();
+                                    for (i, path) in paths.iter().enumerate() {
+                                        futures::executor::block_on(async {
+                                            controller.check().await.map_err(|e| {
+                                                OperationError::from_state(e, &controller)
+                                            })
+                                        })?;
 
-                                let total_paths = paths.len();
-                                for (i, path) in paths.iter().enumerate() {
-                                    futures::executor::block_on(async {
-                                        controller
-                                            .check()
-                                            .await
-                                            .map_err(|e| OperationError::from_state(e, &controller))
-                                    })?;
+                                        controller.set_progress((i as f32) / total_paths as f32);
 
-                                    controller.set_progress((i as f32) / total_paths as f32);
-
-                                    let relative_path = path
-                                        .strip_prefix(relative_root)
-                                        .map_err(|e| OperationError::from_err(e, &controller))?;
-                                    archive
-                                        .append_path_with_name(path, relative_path)
-                                        .map_err(|e| OperationError::from_err(e, &controller))?;
-                                }
-
-                                archive
-                                    .into_inner()
-                                    .and_then(flate2::write::GzEncoder::finish)
-                                    .and_then(|mut writer| writer.flush())
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
-                            }
-                            ArchiveType::Zip => {
-                                let writer = io::BufWriter::new(staged.as_file_mut());
-                                let mut archive = zip::ZipWriter::new(writer);
-
-                                let total_paths = paths.len();
-                                let mut buffer = vec![0; 4 * 1024 * 1024];
-                                for (i, path) in paths.iter().enumerate() {
-                                    futures::executor::block_on(async {
-                                        controller
-                                            .check()
-                                            .await
-                                            .map_err(|s| OperationError::from_state(s, &controller))
-                                    })?;
-
-                                    controller.set_progress((i as f32) / total_paths as f32);
-
-                                    let mut zip_options = zip::write::SimpleFileOptions::default();
-                                    if password.is_some() {
-                                        zip_options = zip_options.with_aes_encryption(
-                                            Aes256,
-                                            password.as_deref().unwrap(),
-                                        );
+                                        let relative_path =
+                                            path.strip_prefix(relative_root).map_err(|e| {
+                                                OperationError::from_err(e, &controller)
+                                            })?;
+                                        archive
+                                            .append_path_with_name(path, relative_path)
+                                            .map_err(|e| {
+                                                OperationError::from_err(e, &controller)
+                                            })?;
                                     }
-                                    let relative_path = path
-                                        .strip_prefix(relative_root)
+
+                                    archive
+                                        .into_inner()
+                                        .and_then(flate2::write::GzEncoder::finish)
+                                        .and_then(|mut writer| writer.flush())
                                         .map_err(|e| OperationError::from_err(e, &controller))?;
-                                    let relative_path =
+                                }
+                                ArchiveType::Zip => {
+                                    let writer = io::BufWriter::new(staged.as_file_mut());
+                                    let mut archive = zip::ZipWriter::new(writer);
+
+                                    let total_paths = paths.len();
+                                    let mut buffer = vec![0; 4 * 1024 * 1024];
+                                    for (i, path) in paths.iter().enumerate() {
+                                        futures::executor::block_on(async {
+                                            controller.check().await.map_err(|s| {
+                                                OperationError::from_state(s, &controller)
+                                            })
+                                        })?;
+
+                                        controller.set_progress((i as f32) / total_paths as f32);
+
+                                        let mut zip_options =
+                                            zip::write::SimpleFileOptions::default();
+                                        if password.is_some() {
+                                            zip_options = zip_options.with_aes_encryption(
+                                                Aes256,
+                                                password.as_deref().unwrap(),
+                                            );
+                                        }
+                                        let relative_path =
+                                            path.strip_prefix(relative_root).map_err(|e| {
+                                                OperationError::from_err(e, &controller)
+                                            })?;
+                                        let relative_path =
                                         relative_path.to_str().ok_or_else(|| {
                                             let message = format!(
                                                 "path {} cannot be represented in a ZIP archive",
@@ -1725,89 +1972,102 @@ impl Operation {
                                             );
                                             OperationError::from_err(message, &controller)
                                         })?;
-                                    let mut file = fs::File::open(path)
-                                        .map_err(|e| OperationError::from_err(e, &controller))?;
-                                    let metadata = file
-                                        .metadata()
-                                        .map_err(|e| OperationError::from_err(e, &controller))?;
+                                        let mut file = fs::File::open(path).map_err(|e| {
+                                            OperationError::from_err(e, &controller)
+                                        })?;
+                                        let metadata = file.metadata().map_err(|e| {
+                                            OperationError::from_err(e, &controller)
+                                        })?;
 
-                                    if let Ok(modified) = metadata.modified()
-                                        && let Some(last_modified) =
-                                            archive::system_time_to_zip_date_time(modified)
-                                    {
-                                        zip_options = zip_options.last_modified_time(last_modified);
-                                    }
-
-                                    #[cfg(unix)]
-                                    {
-                                        use std::os::unix::fs::MetadataExt;
-                                        let mode = metadata.mode();
-                                        zip_options = zip_options.unix_permissions(mode);
-                                    }
-
-                                    if path.is_file() {
-                                        let total = metadata.len();
-                                        if total >= 4 * 1024 * 1024 * 1024 {
-                                            // The large file option must be enabled for files above 4 GiB
-                                            zip_options = zip_options.large_file(true);
+                                        if let Ok(modified) = metadata.modified()
+                                            && let Some(last_modified) =
+                                                archive::system_time_to_zip_date_time(modified)
+                                        {
+                                            zip_options =
+                                                zip_options.last_modified_time(last_modified);
                                         }
-                                        archive.start_file(relative_path, zip_options).map_err(
-                                            |e| OperationError::from_err(e, &controller),
-                                        )?;
-                                        let mut current = 0;
-                                        loop {
-                                            futures::executor::block_on(async {
-                                                controller.check().await.map_err(|s| {
-                                                    OperationError::from_state(s, &controller)
-                                                })
-                                            })?;
 
-                                            let count = file.read(&mut buffer).map_err(|e| {
-                                                OperationError::from_err(e, &controller)
-                                            })?;
-                                            if count == 0 {
-                                                break;
+                                        #[cfg(unix)]
+                                        {
+                                            use std::os::unix::fs::MetadataExt;
+                                            let mode = metadata.mode();
+                                            zip_options = zip_options.unix_permissions(mode);
+                                        }
+
+                                        if path.is_file() {
+                                            let total = metadata.len();
+                                            if total >= 4 * 1024 * 1024 * 1024 {
+                                                // The large file option must be enabled for files above 4 GiB
+                                                zip_options = zip_options.large_file(true);
                                             }
-                                            archive.write_all(&buffer[..count]).map_err(|e| {
-                                                OperationError::from_err(e, &controller)
-                                            })?;
-                                            current += count;
+                                            archive
+                                                .start_file(relative_path, zip_options)
+                                                .map_err(|e| {
+                                                    OperationError::from_err(e, &controller)
+                                                })?;
+                                            let mut current = 0;
+                                            loop {
+                                                futures::executor::block_on(async {
+                                                    controller.check().await.map_err(|s| {
+                                                        OperationError::from_state(s, &controller)
+                                                    })
+                                                })?;
 
-                                            let file_progress = current as f32 / total as f32;
-                                            let total_progress =
-                                                (i as f32 + file_progress) / total_paths as f32;
-                                            controller.set_progress(total_progress);
+                                                let count =
+                                                    file.read(&mut buffer).map_err(|e| {
+                                                        OperationError::from_err(e, &controller)
+                                                    })?;
+                                                if count == 0 {
+                                                    break;
+                                                }
+                                                archive.write_all(&buffer[..count]).map_err(
+                                                    |e| OperationError::from_err(e, &controller),
+                                                )?;
+                                                current += count;
+
+                                                let file_progress = current as f32 / total as f32;
+                                                let total_progress =
+                                                    (i as f32 + file_progress) / total_paths as f32;
+                                                controller.set_progress(total_progress);
+                                            }
+                                        } else {
+                                            archive
+                                                .add_directory(relative_path, zip_options)
+                                                .map_err(|e| {
+                                                    OperationError::from_err(e, &controller)
+                                                })?;
                                         }
-                                    } else {
-                                        archive.add_directory(relative_path, zip_options).map_err(
-                                            |e| OperationError::from_err(e, &controller),
-                                        )?;
                                     }
+
+                                    archive
+                                        .finish()
+                                        .map_err(|e| OperationError::from_err(e, &controller))?
+                                        .flush()
+                                        .map_err(|e| OperationError::from_err(e, &controller))?;
                                 }
-
-                                archive
-                                    .finish()
-                                    .map_err(|e| OperationError::from_err(e, &controller))?
-                                    .flush()
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
                             }
-                        }
 
-                        staged
-                            .as_file()
-                            .sync_all()
-                            .map_err(|e| OperationError::from_err(e, &controller))?;
-                        futures::executor::block_on(controller.check())
-                            .map_err(|e| OperationError::from_state(e, &controller))?;
-                        staged
-                            .persist_noclobber(&to)
-                            .map_err(|e| OperationError::from_err(e.error, &controller))?;
+                            staged
+                                .as_file()
+                                .sync_all()
+                                .map_err(|e| OperationError::from_err(e, &controller))?;
+                            futures::executor::block_on(controller.check())
+                                .map_err(|e| OperationError::from_state(e, &controller))?;
+                            staged
+                                .persist_noclobber(&to)
+                                .map_err(|e| OperationError::from_err(e.error, &controller))?;
 
-                        Ok(op_sel)
-                    },
-                )
-                .await
-                .map_err(operation_error_from_join)?
+                            Ok(op_sel)
+                        },
+                    )
+                    .await
+                    .map_err(operation_error_from_join)??
+                };
+                if failures.is_empty() {
+                    Ok(selection)
+                } else {
+                    end_with_skips(&controller, failures, selection).await
+                }
             }
             Self::Copy { paths, to } => {
                 copy_or_move(paths, to, Method::Copy, msg_tx, controller).await
@@ -1851,48 +2111,44 @@ impl Operation {
                 to,
                 password,
             } => {
-                let controller_clone = controller.clone();
-                compio::runtime::spawn(async move {
-                    let op_sel = compio::runtime::spawn_blocking(move || {
-                        let controller = controller_clone;
-                        let total_paths = paths.len();
-                        let mut op_sel = OperationSelection::default();
-                        for (i, path) in paths.iter().enumerate() {
-                            futures::executor::block_on(async {
-                                controller
-                                    .check()
-                                    .await
-                                    .map_err(|s| OperationError::from_state(s, &controller))
-                            })?;
-
-                            controller.set_progress((i as f32) / total_paths as f32);
-
-                            if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
-                                let dir_name = get_directory_name(file_name);
-                                let mut new_dir = to.join(dir_name);
-
-                                if name_is_taken(&new_dir)
-                                    && let Some(new_dir_parent) = new_dir.parent()
-                                {
-                                    new_dir = copy_unique_path(&new_dir, new_dir_parent);
-                                }
-
-                                op_sel.ignored.push(path.clone());
-                                op_sel.selected.push(new_dir.clone());
-
-                                crate::archive::extract(path, &new_dir, &password, &controller)?;
+                let policy = ErrorPolicy::default();
+                let entry_policy = policy.clone();
+                let placed = Arc::new(std::sync::Mutex::new(HashMap::new()));
+                let placing = Arc::clone(&placed);
+                let extract_controller = controller.clone();
+                let asking = msg_tx.clone();
+                perform_items_with(
+                    policy,
+                    paths.into_vec(),
+                    msg_tx.clone(),
+                    controller.clone(),
+                    |path| (ItemAction::Extract, path.clone()),
+                    move |path: PathBuf, _| {
+                        extract_archive(
+                            &path,
+                            &to,
+                            &password,
+                            &extract_controller,
+                            &placing,
+                            &entry_policy,
+                            &asking,
+                        )
+                    },
+                    move |done| {
+                        let placed = placed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut selection = OperationSelection::default();
+                        for path in done {
+                            if let Some(new_dir) = placed.get(&path) {
+                                selection.ignored.push(path);
+                                selection.selected.push(new_dir.clone());
                             }
                         }
-
-                        Ok::<_, OperationError>(op_sel)
-                    })
-                    .await
-                    .map_err(operation_error_from_join)??;
-
-                    Ok::<_, OperationError>(op_sel)
-                })
+                        selection
+                    },
+                )
                 .await
-                .map_err(operation_error_from_join)?
             }
             Self::Move {
                 paths,
@@ -4947,6 +5203,517 @@ mod tests {
         Ok(())
     }
 
+    /// Performs `operation`, answering each item error with `answer`; also gives the paths asked about.
+    async fn perform_asking_items(
+        operation: Operation,
+        answer: ErrorResolution,
+    ) -> (Result<OperationSelection, OperationError>, Vec<PathBuf>) {
+        let mut asked = Vec::new();
+        let (result, _) = perform_asking(operation, Controller::default(), |failure| {
+            asked.push(failure.path.clone());
+            answer
+        })
+        .await;
+        (result, asked)
+    }
+
+    // An archive that cannot be extracted asks Retry, Skip or Cancel and the rest are extracted;
+    // the operation ends listing the skipped archive, which leaves no folder behind.
+    #[test(compio::test)]
+    async fn extract_skips_a_failing_archive_and_carries_on() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let bad = dir.path().join("bad.zip");
+        fs::write(&bad, b"not an archive")?;
+        let good = dir.path().join("good.zip");
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&good)?);
+            archive.start_file("a.txt", zip::write::SimpleFileOptions::default())?;
+            archive.write_all(b"a")?;
+            archive.finish()?;
+        }
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: vec![bad.clone(), good.clone()].into(),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let err = result.expect_err("a skipped archive ends the extract listing it");
+        assert_eq!(skipped_paths(&err), [bad.clone()]);
+        let OperationErrorType::Skipped { selection, .. } = &err.kind else {
+            unreachable!("skipped_paths checked the kind");
+        };
+        assert_eq!(selection.selected, [dir.path().join("good")]);
+        assert_eq!(asked, [bad]);
+        assert_eq!(fs::read_to_string(dir.path().join("good/a.txt"))?, "a");
+        assert!(
+            !dir.path().join("bad").exists(),
+            "a partial folder was left"
+        );
+        let retried = item_error::retry_operations(
+            &Operation::Extract {
+                paths: Box::new([]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            match &err.kind {
+                OperationErrorType::Skipped { failures, .. } => failures.as_slice(),
+                _ => unreachable!(),
+            },
+        );
+        assert!(
+            matches!(retried.as_slice(), [Operation::Extract { paths, .. }] if paths.len() == 1)
+        );
+        Ok(())
+    }
+
+    // An archive that fails after it began to write leaves no folder, so that skipping it leaves
+    // nothing partial.
+    #[test(compio::test)]
+    async fn extract_removes_what_a_failing_archive_wrote() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("cut.tar");
+        {
+            let mut archive = tar::Builder::new(Vec::new());
+            for name in ["one.txt", "two.txt"] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(2000);
+                header.set_cksum();
+                archive.append_data(&mut header, name, &[b'x'; 2000][..])?;
+            }
+            let mut bytes = archive.into_inner()?;
+            bytes.truncate(2600);
+            fs::write(&archive_path, bytes)?;
+        }
+        let (result, _) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path.clone()]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        assert_eq!(skipped_paths(&result.expect_err("skipped")), [archive_path]);
+        assert!(
+            !dir.path().join("cut").exists(),
+            "a partial folder was left"
+        );
+        Ok(())
+    }
+
+    // The files under a folder source are archived with it.
+    #[test(compio::test)]
+    async fn compress_archives_what_is_under_a_folder() -> io::Result<()> {
+        let dir = empty_fs()?;
+        fs::create_dir_all(dir.path().join("folder"))?;
+        fs::write(dir.path().join("folder/f.txt"), b"f")?;
+        let target = dir.path().join("archive.zip");
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![dir.path().join("folder")],
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            ErrorResolution::Cancel,
+        )
+        .await;
+        result.expect("nothing failed");
+        assert!(asked.is_empty());
+        let archive = zip::ZipArchive::new(fs::File::open(&target)?)?;
+        assert_eq!(archive.len(), 2);
+        Ok(())
+    }
+
+    /// A zip archive of `entries`, each a name and its content.
+    fn zip_of(path: &Path, entries: &[(&str, &str)]) -> io::Result<()> {
+        let mut archive = zip::ZipWriter::new(fs::File::create(path)?);
+        for (name, content) in entries {
+            archive.start_file(*name, zip::write::SimpleFileOptions::default())?;
+            archive.write_all(content.as_bytes())?;
+        }
+        archive.finish()?;
+        Ok(())
+    }
+
+    /// A tar archive of `entries`, each a name and its content.
+    fn tar_of(path: &Path, entries: &[(&str, &str)]) -> io::Result<()> {
+        let mut archive = tar::Builder::new(Vec::new());
+        for (name, content) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append_data(&mut header, name, content.as_bytes())?;
+        }
+        fs::write(path, archive.into_inner()?)
+    }
+
+    /// The entries that an extract skipped, as the messages say, and the archives it listed.
+    fn skipped_entries(err: &OperationError) -> Vec<(PathBuf, String)> {
+        let OperationErrorType::Skipped { failures, .. } = &err.kind else {
+            panic!("expected the skipped items, got {err:?}");
+        };
+        failures
+            .iter()
+            .map(|failure| (failure.path.clone(), failure.message.clone()))
+            .collect()
+    }
+
+    // The entries in these archives: the file "b" cannot be made where the folder "b" is.
+    const BLOCKED: &[(&str, &str)] = &[
+        ("a.txt", "a"),
+        ("b/x.txt", "x"),
+        ("b", "blocked"),
+        ("c.txt", "c"),
+    ];
+
+    // An entry that fails asks, and once skipped is listed with its archive while the rest of the
+    // archive is extracted, leaving no file where the entry failed.
+    async fn extract_skips_a_failing_entry(name: &str) -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join(name);
+        if name.ends_with(".zip") {
+            zip_of(&archive_path, BLOCKED)?;
+        } else {
+            tar_of(&archive_path, BLOCKED)?;
+        }
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path.clone()]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let err = result.expect_err("a skipped entry ends the extract listing it");
+        let skipped = skipped_entries(&err);
+        assert_eq!(asked, [archive_path.clone()]);
+        let [(path, message)] = skipped.as_slice() else {
+            panic!("expected one skipped entry: {skipped:?}");
+        };
+        assert_eq!(path, &archive_path);
+        assert!(message.starts_with("b: "), "{message}");
+        let causes: Vec<&str> = message.split(": ").collect();
+        assert!(
+            causes.windows(2).all(|pair| pair[0] != pair[1]),
+            "a cause is repeated: {message}"
+        );
+        let folder = dir.path().join(name.split('.').next().unwrap());
+        assert_eq!(fs::read_to_string(folder.join("a.txt"))?, "a");
+        assert_eq!(fs::read_to_string(folder.join("b/x.txt"))?, "x");
+        assert_eq!(fs::read_to_string(folder.join("c.txt"))?, "c");
+        assert!(
+            folder.join("b").is_dir(),
+            "the folder that blocked the entry"
+        );
+        let OperationErrorType::Skipped { selection, .. } = &err.kind else {
+            unreachable!()
+        };
+        assert_eq!(selection.selected, [folder]);
+        Ok(())
+    }
+
+    #[test(compio::test)]
+    async fn zip_skips_a_failing_entry() -> io::Result<()> {
+        extract_skips_a_failing_entry("blocked.zip").await
+    }
+
+    #[test(compio::test)]
+    async fn tar_skips_a_failing_entry() -> io::Result<()> {
+        extract_skips_a_failing_entry("blocked.tar").await
+    }
+
+    // Skip with Apply to all spans the entries of every archive of the operation: it is asked
+    // once.
+    #[test(compio::test)]
+    async fn skip_for_all_spans_the_entries_of_every_archive() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let (one, two) = (dir.path().join("one.zip"), dir.path().join("two.tar"));
+        zip_of(&one, BLOCKED)?;
+        tar_of(&two, BLOCKED)?;
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: vec![one.clone(), two.clone()].into(),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(true),
+        )
+        .await;
+
+        let skipped = skipped_entries(&result.expect_err("the entries are listed"));
+        assert_eq!(asked, [one.clone()], "asked once");
+        assert_eq!(
+            skipped
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
+            [one, two]
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("two/c.txt"))?, "c");
+        Ok(())
+    }
+
+    // Retry runs the entry again; it still fails, and Skip then ends it.
+    #[test(compio::test)]
+    async fn a_retried_entry_asks_again() -> io::Result<()> {
+        for name in ["retry.zip", "retry.tar"] {
+            let dir = empty_fs()?;
+            let archive_path = dir.path().join(name);
+            if name.ends_with(".zip") {
+                zip_of(&archive_path, BLOCKED)?;
+            } else {
+                tar_of(&archive_path, BLOCKED)?;
+            }
+            let answers =
+                std::sync::Mutex::new(vec![ErrorResolution::Retry, ErrorResolution::Skip(false)]);
+            let (tx, mut rx) = mpsc::channel(1);
+            let operation = Operation::Extract {
+                paths: Box::new([archive_path.clone()]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            };
+            let run = async move {
+                operation
+                    .perform(&sync::Mutex::new(tx).into(), Controller::default())
+                    .await
+            };
+            let answering = async move {
+                let mut asked = 0;
+                while let Some(msg) = rx.next().await {
+                    if let Message::DialogPush(DialogPage::ItemError { tx, .. }, _) = msg {
+                        asked += 1;
+                        let answer = answers.lock().unwrap().remove(0);
+                        tx.send(answer).await.expect("the extract waits");
+                    }
+                }
+                asked
+            };
+            let (result, asked) = future::join(run, answering).await;
+            assert_eq!(asked, 2, "{name}");
+            assert_eq!(
+                skipped_entries(&result.expect_err("listed")).len(),
+                1,
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    // A tar cut inside an entry's data asks one question, about the archive, lists no entry and
+    // leaves no folder.
+    #[test(compio::test)]
+    async fn a_tar_cut_inside_an_entry_asks_about_the_archive_only() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("cut.tar");
+        tar_of(
+            &archive_path,
+            &[("one.txt", &"x".repeat(2000)), ("two.txt", "y")],
+        )?;
+        let bytes = fs::read(&archive_path)?;
+        fs::write(&archive_path, &bytes[..1000])?;
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path.clone()]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let skipped = skipped_entries(&result.expect_err("the archive is skipped"));
+        assert_eq!(asked, [archive_path.clone()]);
+        assert_eq!(skipped.len(), 1);
+        assert!(!skipped[0].1.starts_with("one.txt: "), "{}", skipped[0].1);
+        assert!(!dir.path().join("cut").exists(), "a folder was left");
+        Ok(())
+    }
+
+    // A folder entry with restrictive permissions is applied last, so its files are extracted.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_read_only_folder_entry_does_not_block_its_files() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("ro.tar");
+        {
+            let mut archive = tar::Builder::new(Vec::new());
+            let mut folder = tar::Header::new_gnu();
+            folder.set_entry_type(tar::EntryType::Directory);
+            folder.set_mode(0o555);
+            folder.set_size(0);
+            folder.set_cksum();
+            archive.append_data(&mut folder, "ro/", io::empty())?;
+            let mut inner = tar::Header::new_gnu();
+            inner.set_entry_type(tar::EntryType::Directory);
+            inner.set_mode(0o755);
+            inner.set_size(0);
+            inner.set_cksum();
+            archive.append_data(&mut inner, "ro/sub/", io::empty())?;
+            let mut file = tar::Header::new_gnu();
+            file.set_size(1);
+            file.set_mode(0o644);
+            file.set_cksum();
+            archive.append_data(&mut file, "ro/sub/f.txt", &b"f"[..])?;
+            fs::write(&archive_path, archive.into_inner()?)?;
+        }
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Cancel,
+        )
+        .await;
+        result.expect("extracted");
+        assert!(asked.is_empty(), "{asked:?}");
+        let folder = dir.path().join("ro/ro");
+        assert_eq!(fs::read_to_string(folder.join("sub/f.txt"))?, "f");
+        assert_eq!(fs::metadata(&folder)?.permissions().mode() & 0o777, 0o555);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    // An archive is listed once for the retry, however many of its entries were skipped.
+    #[test]
+    fn retrying_skipped_entries_extracts_each_archive_once() {
+        let failure = |archive: &str, message: &str| ItemFailure {
+            action: ItemAction::Extract,
+            path: PathBuf::from(archive),
+            to: PathBuf::from("/out"),
+            message: message.to_string(),
+            removal: false,
+        };
+        let retried = item_error::retry_operations(
+            &Operation::Extract {
+                paths: Box::new([]),
+                to: PathBuf::from("/out"),
+                password: None,
+            },
+            &[
+                failure("/a.zip", "x: bad"),
+                failure("/a.zip", "y: bad"),
+                failure("/b.tar", "z: bad"),
+            ],
+        );
+        assert!(matches!(
+            retried.as_slice(),
+            [Operation::Extract { paths, .. }] if paths.as_ref() == [PathBuf::from("/a.zip"), PathBuf::from("/b.tar")]
+        ));
+    }
+
+    // Cancel in the question ends the extract cancelled, with nothing partial left.
+    #[test(compio::test)]
+    async fn extract_cancelled_in_its_question_leaves_no_folder() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let bad = dir.path().join("bad.zip");
+        fs::write(&bad, b"not an archive")?;
+        let controller = Controller::default();
+        let (result, asked) = perform_asking(
+            Operation::Extract {
+                paths: Box::new([bad]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            controller.clone(),
+            |_| ErrorResolution::Cancel,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(asked, 1);
+        assert!(controller.is_cancelled(), "{:?}", controller.state());
+        assert!(!dir.path().join("bad").exists());
+        Ok(())
+    }
+
+    // A source that cannot be read asks and, once skipped, is left out of the archive, which is
+    // made from the rest; with Apply to all it asks once for several.
+    async fn compress_skips_a_failing_source(
+        archive_type: crate::app::ArchiveType,
+    ) -> io::Result<()> {
+        let dir = empty_fs()?;
+        let good = dir.path().join("good.txt");
+        fs::write(&good, b"good")?;
+        let (gone, gone_too) = (dir.path().join("gone.txt"), dir.path().join("gone2.txt"));
+        let target = dir
+            .path()
+            .join(format!("archive{}", archive_type.extension()));
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![gone.clone(), good, gone_too.clone()],
+                to: target.clone(),
+                archive_type,
+                password: None,
+            },
+            ErrorResolution::Skip(true),
+        )
+        .await;
+
+        let err = result.expect_err("skipped sources end the compress listing them");
+        assert_eq!(skipped_paths(&err), [gone.clone(), gone_too]);
+        assert_eq!(asked, [gone], "Apply to all asks once");
+        let names: Vec<String> = match archive_type {
+            crate::app::ArchiveType::Zip => {
+                let mut archive = zip::ZipArchive::new(fs::File::open(&target)?)?;
+                (0..archive.len())
+                    .map(|i| {
+                        archive
+                            .by_index(i)
+                            .and_then(|f| f.name().map(|n| n.into_owned()))
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+            crate::app::ArchiveType::Tgz => {
+                let decoder = flate2::read::GzDecoder::new(fs::File::open(&target)?);
+                tar::Archive::new(decoder)
+                    .entries()?
+                    .map(|e| Ok(e?.path()?.to_string_lossy().into_owned()))
+                    .collect::<io::Result<_>>()?
+            }
+        };
+        assert_eq!(names, ["good.txt"]);
+        Ok(())
+    }
+
+    #[test(compio::test)]
+    async fn zip_skips_a_failing_source() -> io::Result<()> {
+        compress_skips_a_failing_source(crate::app::ArchiveType::Zip).await
+    }
+
+    #[test(compio::test)]
+    async fn tgz_skips_a_failing_source() -> io::Result<()> {
+        compress_skips_a_failing_source(crate::app::ArchiveType::Tgz).await
+    }
+
+    // When every source is skipped no archive is made.
+    #[test(compio::test)]
+    async fn compress_with_every_source_skipped_makes_no_archive() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let target = dir.path().join("archive.zip");
+        let (result, _) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![dir.path().join("gone.txt")],
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!target.exists());
+        Ok(())
+    }
+
     /// Empties the Trash `B` under `controller`, answering every item error with `answer`.
     async fn empty_trash_answering<B: TrashExt + 'static>(
         controller: Controller,
@@ -5312,14 +6079,17 @@ mod tests {
             archive.finish()?;
         }
 
-        let (tx, _rx) = mpsc::channel(1);
-        Operation::Extract {
-            paths: Box::new([archive_path]),
-            to: fs.path().to_path_buf(),
-            password: None,
-        }
-        .perform(&sync::Mutex::new(tx).into(), Controller::default())
-        .await?;
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path]),
+                to: fs.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        assert!(asked.is_empty(), "{asked:?}");
+        result?;
 
         assert_eq!(fs::read_to_string(extract_dir.join("a/FileA"))?, "a");
         assert_eq!(fs::read_to_string(extract_dir.join("FileB"))?, "b");
@@ -5350,14 +6120,17 @@ mod tests {
             archive.finish()?;
         }
 
-        let (tx, _rx) = mpsc::channel(1);
-        Operation::Extract {
-            paths: Box::new([archive_path]),
-            to: fs.path().to_path_buf(),
-            password: None,
-        }
-        .perform(&sync::Mutex::new(tx).into(), Controller::default())
-        .await?;
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path]),
+                to: fs.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        assert!(asked.is_empty(), "{asked:?}");
+        result?;
 
         assert_eq!(fs::read_link(&link)?, fs.path().join("missing"));
         let extracted = fs.path().join(format!("archive ({} 1)", fl!("copy_noun")));
@@ -5416,5 +6189,1005 @@ mod tests {
         let panicked = operation_error_from_join(JoinError::Panicked(Box::new(())));
         assert!(matches!(cancelled.kind, OperationErrorType::Generic(_)));
         assert_ne!(cancelled.to_string(), panicked.to_string());
+    }
+
+    // A cancel that stops an extract while it reads the archive ends the extract cancelled: it is
+    // not asked about as a failure of the archive.
+    #[test]
+    fn an_extract_stopped_by_a_cancel_stays_cancelled() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("a.tar");
+        {
+            let mut archive = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2000);
+            header.set_cksum();
+            archive.append_data(&mut header, "one.txt", &[b'x'; 2000][..])?;
+            fs::write(&archive_path, archive.into_inner()?)?;
+        }
+        let controller = Controller::default();
+        controller.cancel();
+        let placed = std::sync::Mutex::new(std::collections::HashMap::new());
+
+        let (tx, _rx) = mpsc::channel(1);
+        let result = super::extract_archive(
+            &archive_path,
+            dir.path(),
+            &None,
+            &controller,
+            &placed,
+            &item_error::ErrorPolicy::default(),
+            &sync::Mutex::new(tx).into(),
+        );
+
+        assert!(matches!(result, Err(super::StepError::Stop(_))));
+        assert!(controller.is_cancelled(), "{:?}", controller.state());
+        assert!(!dir.path().join("a").exists(), "a partial folder was left");
+        Ok(())
+    }
+
+    // A password-protected archive ends the extract asking for its password, not as an item
+    // error, and leaves no folder.
+    #[test(compio::test)]
+    async fn an_encrypted_archive_ends_the_extract_asking_for_its_password() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let locked = dir.path().join("locked.zip");
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&locked)?);
+            let options = zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, "password");
+            archive.start_file("a.txt", options)?;
+            archive.write_all(b"a")?;
+            archive.finish()?;
+        }
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([locked]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        assert!(asked.is_empty(), "{asked:?}");
+        let err = result.expect_err("an encrypted archive needs its password");
+        assert!(
+            matches!(err.kind, OperationErrorType::PasswordRequired),
+            "{err:?}"
+        );
+        assert!(
+            !dir.path().join("locked").exists(),
+            "a partial folder was left"
+        );
+        Ok(())
+    }
+
+    // An extract makes its folder before it writes into it, as the next free copy of the name
+    // while the name is taken, so the folder it removes after a failure is always its own.
+    #[test]
+    fn an_extract_folder_is_made_under_a_free_name() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let taken = dir.path().join("archive");
+        fs::create_dir(&taken)?;
+        fs::write(taken.join("mine.txt"), b"mine")?;
+
+        let reserved = super::reserve_folder(dir.path(), "archive")?;
+
+        assert_ne!(reserved, taken);
+        assert_eq!(reserved.parent(), Some(dir.path()));
+        assert_eq!(fs::read_dir(&reserved)?.count(), 0);
+        assert_eq!(fs::read(taken.join("mine.txt"))?, b"mine");
+        assert_eq!(
+            super::reserve_folder(dir.path(), "free")?,
+            dir.path().join("free")
+        );
+        assert!(dir.path().join("free").is_dir());
+        Ok(())
+    }
+
+    /// The names of the entries of the archive `target` of `archive_type`.
+    fn archive_names(
+        archive_type: crate::app::ArchiveType,
+        target: &Path,
+    ) -> io::Result<Vec<String>> {
+        match archive_type {
+            crate::app::ArchiveType::Zip => {
+                let mut archive = zip::ZipArchive::new(fs::File::open(target)?)?;
+                (0..archive.len())
+                    .map(|i| {
+                        archive
+                            .by_index(i)
+                            .and_then(|f| f.name().map(|n| n.into_owned()))
+                            .map_err(io::Error::other)
+                    })
+                    .collect()
+            }
+            crate::app::ArchiveType::Tgz => {
+                let decoder = flate2::read::GzDecoder::new(fs::File::open(target)?);
+                tar::Archive::new(decoder)
+                    .entries()?
+                    .map(|e| Ok(e?.path()?.to_string_lossy().into_owned()))
+                    .collect()
+            }
+        }
+    }
+
+    /// Compresses a folder holding `good.txt` and the entry `bad` that `make_bad` makes,
+    /// answering each question `answer`; gives the result, the paths asked about, `bad` and the
+    /// archive's entries.
+    #[cfg(unix)]
+    async fn compress_folder_with(
+        archive_type: crate::app::ArchiveType,
+        make_bad: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<(
+        Result<OperationSelection, OperationError>,
+        Vec<PathBuf>,
+        PathBuf,
+        Vec<String>,
+    )> {
+        let dir = empty_fs()?;
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("good.txt"), b"good")?;
+        let bad = folder.join("bad");
+        make_bad(&bad)?;
+        let target = dir
+            .path()
+            .join(format!("archive{}", archive_type.extension()));
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![folder],
+                to: target.clone(),
+                archive_type,
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        let names = archive_names(archive_type, &target)?;
+        Ok((result, asked, bad, names))
+    }
+
+    // An entry that the archive's writer cannot read, though it can be listed, is asked about
+    // before anything is written, and once skipped is left out of the archive made of the rest.
+    #[cfg(unix)]
+    async fn compress_skips_an_unarchivable_entry(
+        archive_type: crate::app::ArchiveType,
+        make_bad: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (result, asked, bad, names) = compress_folder_with(archive_type, make_bad).await?;
+        assert_eq!(asked, [bad.clone()], "{result:?}");
+        assert_eq!(
+            skipped_paths(&result.expect_err("a skipped entry ends the compress listing it")),
+            [bad]
+        );
+        assert!(
+            names.iter().any(|name| name == "folder/good.txt"),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|name| name.ends_with("bad")), "{names:?}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn dangling_link(path: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(path.with_file_name("missing"), path)
+    }
+
+    #[cfg(unix)]
+    fn socket(path: &Path) -> io::Result<()> {
+        std::os::unix::net::UnixListener::bind(path).map(drop)
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn zip_skips_a_dangling_link() -> io::Result<()> {
+        compress_skips_an_unarchivable_entry(crate::app::ArchiveType::Zip, dangling_link).await
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn tgz_skips_a_dangling_link() -> io::Result<()> {
+        compress_skips_an_unarchivable_entry(crate::app::ArchiveType::Tgz, dangling_link).await
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn zip_skips_a_socket() -> io::Result<()> {
+        compress_skips_an_unarchivable_entry(crate::app::ArchiveType::Zip, socket).await
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn tgz_skips_a_socket() -> io::Result<()> {
+        compress_skips_an_unarchivable_entry(crate::app::ArchiveType::Tgz, socket).await
+    }
+
+    // A named pipe is asked about without being opened: reading it would wait for a writer that
+    // never comes.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn zip_skips_a_named_pipe() -> io::Result<()> {
+        compress_skips_an_unarchivable_entry(
+            crate::app::ArchiveType::Zip,
+            super::test_faults::mkfifo,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn tgz_skips_a_named_pipe() -> io::Result<()> {
+        compress_skips_an_unarchivable_entry(
+            crate::app::ArchiveType::Tgz,
+            super::test_faults::mkfifo,
+        )
+        .await
+    }
+
+    // A link to a readable file is read through, as the archive's writer reads it, and archived
+    // with the rest without a question.
+    #[cfg(unix)]
+    async fn compress_archives_a_link_to_a_file(
+        archive_type: crate::app::ArchiveType,
+    ) -> io::Result<()> {
+        let (result, asked, link, names) = compress_folder_with(archive_type, |path| {
+            std::os::unix::fs::symlink("good.txt", path)
+        })
+        .await?;
+        assert!(asked.is_empty(), "{asked:?}");
+        result.expect("a link to a readable file is archived");
+        let link_name = format!("folder/{}", link.file_name().unwrap().to_string_lossy());
+        assert!(names.contains(&link_name), "{names:?}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn zip_archives_a_link_to_a_file() -> io::Result<()> {
+        compress_archives_a_link_to_a_file(crate::app::ArchiveType::Zip).await
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn tgz_archives_a_link_to_a_file() -> io::Result<()> {
+        compress_archives_a_link_to_a_file(crate::app::ArchiveType::Tgz).await
+    }
+
+    /// A file no one but root can read. Fails the test when permissions do not apply to the user
+    /// running it, since the check would then read the file.
+    #[cfg(target_os = "linux")]
+    fn unreadable_file(path: &Path) -> io::Result<()> {
+        fs::write(path, b"secret")?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000))?;
+        assert!(
+            fs::File::open(path).is_err(),
+            "the test needs a user whose access file permissions limit"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn zip_skips_an_unreadable_file() -> io::Result<()> {
+        compress_skips_an_unarchivable_entry(crate::app::ArchiveType::Zip, unreadable_file).await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn tgz_skips_an_unreadable_file() -> io::Result<()> {
+        compress_skips_an_unarchivable_entry(crate::app::ArchiveType::Tgz, unreadable_file).await
+    }
+
+    // A linked folder is read through its link, as the archive's writer reads it: one that
+    // cannot be listed is asked about rather than archived empty or failing the compress.
+    #[cfg(target_os = "linux")]
+    async fn compress_asks_about_a_linked_folder_it_cannot_list(
+        archive_type: crate::app::ArchiveType,
+    ) -> io::Result<()> {
+        let dir = empty_fs()?;
+        let hidden = dir.path().join("hidden");
+        fs::create_dir(&hidden)?;
+        fs::write(hidden.join("secret.txt"), b"secret")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&hidden, &link)?;
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000))?;
+        assert!(
+            fs::read_dir(&hidden).is_err(),
+            "the test needs a user whose access file permissions limit"
+        );
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![link.clone()],
+                to: dir
+                    .path()
+                    .join(format!("archive{}", archive_type.extension())),
+                archive_type,
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755))?;
+
+        assert_eq!(asked, [link.clone()], "{result:?}");
+        assert_eq!(skipped_paths(&result.expect_err("skipped")), [link]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn zip_asks_about_a_linked_folder_it_cannot_list() -> io::Result<()> {
+        compress_asks_about_a_linked_folder_it_cannot_list(crate::app::ArchiveType::Zip).await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn tgz_asks_about_a_linked_folder_it_cannot_list() -> io::Result<()> {
+        compress_asks_about_a_linked_folder_it_cannot_list(crate::app::ArchiveType::Tgz).await
+    }
+
+    // An archive that is only dots before its extension is extracted into a new folder in its
+    // destination, as any other archive is.
+    #[test(compio::test)]
+    async fn an_archive_named_only_by_dots_is_extracted_into_a_folder_of_its_own() -> io::Result<()>
+    {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("...zip");
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path)?);
+            archive.start_file("a.txt", zip::write::SimpleFileOptions::default())?;
+            archive.write_all(b"a")?;
+            archive.finish()?;
+        }
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        assert!(asked.is_empty(), "{asked:?}");
+        let selection = result.expect("the archive is extracted");
+        let [folder] = selection.selected.as_slice() else {
+            panic!("one folder is selected: {selection:?}");
+        };
+        assert_eq!(folder.parent(), Some(dir.path()));
+        assert_eq!(fs::read_to_string(folder.join("a.txt"))?, "a");
+        assert!(
+            !dir.path().join("a.txt").exists(),
+            "extracted beside the archive"
+        );
+        Ok(())
+    }
+
+    /// Reserves `name` in `to` and gives the kind of its error.
+    fn reservation_result(to: &Path, name: &str) -> Result<(), io::ErrorKind> {
+        super::reserve_folder(to, name)
+            .map(drop)
+            .map_err(|err| err.kind())
+    }
+
+    // A name that is not one entry of a folder is refused before anything is made.
+    #[test]
+    fn a_name_that_is_not_a_folder_entry_fails_its_reservation() -> io::Result<()> {
+        let dir = empty_fs()?;
+        for name in ["", ".", "..", "a/b"] {
+            assert_eq!(
+                reservation_result(dir.path(), name),
+                Err(io::ErrorKind::InvalidInput),
+                "{name:?}"
+            );
+        }
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    // A reservation that is always offered a taken name ends, after a bounded number of tries.
+    #[test]
+    fn a_reservation_that_is_always_offered_a_taken_name_ends() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let taken = dir.path().join("archive");
+        fs::create_dir(&taken)?;
+        let offered = std::cell::Cell::new(0_usize);
+
+        let result = super::reserve_folder_with(dir.path(), "archive", |_, _| {
+            offered.set(offered.get() + 1);
+            assert!(offered.get() <= 1000, "the reservation does not end");
+            taken.clone()
+        });
+
+        assert_eq!(
+            result.map_err(|err| err.kind()),
+            Err(io::ErrorKind::AlreadyExists)
+        );
+        Ok(())
+    }
+
+    // A folder that cannot be made for a reason other than a taken name, as in a missing
+    // folder, fails its reservation at once.
+    #[test]
+    fn a_folder_that_cannot_be_made_fails_its_reservation() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let missing = dir.path().join("missing");
+        assert_eq!(
+            reservation_result(&missing, "archive"),
+            Err(io::ErrorKind::NotFound)
+        );
+        assert!(!missing.exists());
+        Ok(())
+    }
+
+    // A name that another extract frees between the reservation's failed make and its choice of
+    // a copy is made again rather than failed.
+    #[test]
+    fn a_folder_name_freed_meanwhile_is_reserved_again() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let held = dir.path().join("archive");
+        fs::create_dir(&held)?;
+        let freed = std::cell::Cell::new(false);
+
+        let reserved = super::reserve_folder_with(dir.path(), "archive", |base, to| {
+            // The other extract fails and removes its folder.
+            if !freed.replace(true) {
+                fs::remove_dir(&held).expect("the other extract's folder is removed");
+            }
+            super::copy_unique_path(base, to)
+        })?;
+
+        assert_eq!(reserved, held);
+        assert!(reserved.is_dir());
+        Ok(())
+    }
+
+    // An archive whose name without its extension is empty, `.` or `..` is extracted into a new
+    // folder named after the whole archive name, not after its destination.
+    #[test(compio::test)]
+    async fn an_archive_named_only_by_dots_gets_a_folder_named_after_it() -> io::Result<()> {
+        for name in [".zip", "..zip", "...zip"] {
+            let dir = empty_fs()?;
+            let archive_path = dir.path().join(name);
+            {
+                let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path)?);
+                archive.start_file("a.txt", zip::write::SimpleFileOptions::default())?;
+                archive.write_all(b"a")?;
+                archive.finish()?;
+            }
+            let to = dir.path().join("out");
+            fs::create_dir(&to)?;
+            let (result, asked) = perform_asking_items(
+                Operation::Extract {
+                    paths: Box::new([archive_path]),
+                    to: to.clone(),
+                    password: None,
+                },
+                ErrorResolution::Skip(false),
+            )
+            .await;
+
+            assert!(asked.is_empty(), "{name}: {asked:?}");
+            let selection = result.expect("the archive is extracted");
+            assert_eq!(selection.selected, [to.join(name)], "{name}");
+            assert_eq!(
+                fs::read_to_string(to.join(name).join("a.txt"))?,
+                "a",
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Lowercase letters in no pattern, which compress poorly, so that a cut of the compressed
+    /// archive lands inside them.
+    fn noise(len: usize) -> String {
+        let mut seed = 1u32;
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                char::from(b'a' + ((seed >> 16) % 26) as u8)
+            })
+            .collect()
+    }
+
+    /// The tar at `path` compressed with gzip in place.
+    fn gzip_in_place(path: &Path) -> io::Result<()> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&fs::read(path)?)?;
+        fs::write(path, encoder.finish()?)
+    }
+
+    /// A zip whose first entry, a.txt, fails on its checksum after it began to write, and whose
+    /// second entry, b.txt, is good.
+    fn zip_failing_after_a_write(path: &Path) -> io::Result<()> {
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(path)?);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            archive.start_file("a.txt", stored)?;
+            archive.write_all("x".repeat(10_000).as_bytes())?;
+            archive.start_file("b.txt", stored)?;
+            archive.write_all(b"b")?;
+            archive.finish()?;
+        }
+        let mut bytes = fs::read(path)?;
+        let data = bytes
+            .windows(1000)
+            .position(|window| window.iter().all(|byte| *byte == b'x'))
+            .expect("the stored data");
+        bytes[data + 5000] = b'y';
+        fs::write(path, bytes)
+    }
+
+    // An entry that fails after it began to write, here on its checksum, leaves no partial file
+    // once skipped, and the rest of the archive is extracted.
+    #[test(compio::test)]
+    async fn a_skipped_entry_leaves_no_partly_written_file() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("crc.zip");
+        zip_failing_after_a_write(&archive_path)?;
+
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path.clone()]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let skipped = skipped_entries(&result.expect_err("the entry is listed"));
+        assert_eq!(asked, [archive_path]);
+        assert!(skipped[0].1.starts_with("a.txt: "), "{skipped:?}");
+        let folder = dir.path().join("crc");
+        assert!(!folder.join("a.txt").exists(), "a partial file was left");
+        assert_eq!(fs::read_to_string(folder.join("b.txt"))?, "b");
+        Ok(())
+    }
+
+    // The partial file of a skipped entry is removed also where the destination is reached
+    // through a link to a folder.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_skipped_entry_leaves_no_partial_file_under_a_linked_destination() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let real = dir.path().join("real");
+        fs::create_dir(&real)?;
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked)?;
+        let archive_path = dir.path().join("crc.zip");
+        zip_failing_after_a_write(&archive_path)?;
+
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path.clone()]),
+                to: linked,
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        result.expect_err("the entry is listed");
+        assert_eq!(asked, [archive_path]);
+        assert!(!real.join("crc/a.txt").exists(), "a partial file was left");
+        assert_eq!(fs::read_to_string(real.join("crc/b.txt"))?, "b");
+        Ok(())
+    }
+
+    // A skipped entry removes only a file it wrote: here a link among the entries leads it onto
+    // the file of another entry, which stays.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_skipped_entry_keeps_a_file_it_did_not_write() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("aliased.zip");
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path)?);
+            let options = zip::write::SimpleFileOptions::default();
+            archive.start_file("a.txt", options)?;
+            archive.write_all(b"a")?;
+            archive.add_symlink("x", ".", options)?;
+            archive.add_symlink("x/a.txt", "anything", options)?;
+            archive.finish()?;
+        }
+
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path.clone()]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let skipped = skipped_entries(&result.expect_err("the entry is listed"));
+        assert_eq!(asked, [archive_path]);
+        assert!(skipped[0].1.starts_with("x/a.txt: "), "{skipped:?}");
+        assert_eq!(fs::read_to_string(dir.path().join("aliased/a.txt"))?, "a");
+        Ok(())
+    }
+
+    // Retry runs a failed entry again, here once its path is free, and extracts it; a tar is read
+    // again up to the entry, past extension entries such as a long name.
+    #[test(compio::test)]
+    async fn a_retried_entry_is_extracted_once_its_path_is_free() -> io::Result<()> {
+        let long = format!("{}/long.txt", "d".repeat(120));
+        let entries = [
+            ("a.txt", "a"),
+            (long.as_str(), "long"),
+            ("b/x.txt", "x"),
+            ("b", "blocked"),
+            ("c.txt", "c"),
+        ];
+        for name in ["retried.zip", "retried.tar", "retried.tar.gz"] {
+            let dir = empty_fs()?;
+            let archive_path = dir.path().join(name);
+            if name.ends_with(".zip") {
+                zip_of(&archive_path, &entries)?;
+            } else {
+                tar_of(&archive_path, &entries)?;
+            }
+            if name.ends_with(".gz") {
+                gzip_in_place(&archive_path)?;
+            }
+            let mut asked = 0;
+            let (result, _) = perform_asking(
+                Operation::Extract {
+                    paths: Box::new([archive_path]),
+                    to: dir.path().to_path_buf(),
+                    password: None,
+                },
+                Controller::default(),
+                |failure| {
+                    asked += 1;
+                    if asked > 1 {
+                        return ErrorResolution::Skip(false);
+                    }
+                    fs::rename(failure.to.join("b"), failure.to.join("moved"))
+                        .expect("the folder that blocks the entry moves");
+                    ErrorResolution::Retry
+                },
+            )
+            .await;
+
+            result.unwrap_or_else(|err| panic!("{name}: {err:?}"));
+            assert_eq!(asked, 1, "{name}");
+            let folder = dir.path().join("retried");
+            assert_eq!(fs::read_to_string(folder.join("b"))?, "blocked", "{name}");
+            assert_eq!(
+                fs::read_to_string(folder.join("moved/x.txt"))?,
+                "x",
+                "{name}"
+            );
+            assert_eq!(fs::read_to_string(folder.join(&long))?, "long", "{name}");
+        }
+        Ok(())
+    }
+
+    // Cancel in an entry's question ends the extract cancelled and leaves no folder.
+    #[test(compio::test)]
+    async fn cancel_in_an_entry_question_leaves_no_folder() -> io::Result<()> {
+        for name in ["cancel.zip", "cancel.tar"] {
+            let dir = empty_fs()?;
+            let archive_path = dir.path().join(name);
+            if name.ends_with(".zip") {
+                zip_of(&archive_path, BLOCKED)?;
+            } else {
+                tar_of(&archive_path, BLOCKED)?;
+            }
+            let controller = Controller::default();
+            let (result, asked) = perform_asking(
+                Operation::Extract {
+                    paths: Box::new([archive_path]),
+                    to: dir.path().to_path_buf(),
+                    password: None,
+                },
+                controller.clone(),
+                |_| ErrorResolution::Cancel,
+            )
+            .await;
+
+            assert!(result.is_err(), "{name}");
+            assert_eq!(asked, 1, "{name}");
+            assert!(
+                controller.is_cancelled(),
+                "{name}: {:?}",
+                controller.state()
+            );
+            assert!(
+                !dir.path().join("cancel").exists(),
+                "{name}: a folder was left"
+            );
+        }
+        Ok(())
+    }
+
+    // An archive that fails after one of its entries was skipped is listed once, as the archive:
+    // the entry skips of a failed attempt go with its folder.
+    #[test(compio::test)]
+    async fn an_archive_failing_after_a_skipped_entry_lists_only_the_archive() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("late.tar");
+        let big = "z".repeat(2000);
+        let mut entries: Vec<(&str, &str)> = BLOCKED.to_vec();
+        entries.push(("big.txt", &big));
+        tar_of(&archive_path, &entries)?;
+        let mut bytes = fs::read(&archive_path)?;
+        // Past the end blocks and into the data of the last entry.
+        bytes.truncate(bytes.len() - 1024 - 1500);
+        fs::write(&archive_path, bytes)?;
+
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path.clone()]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let skipped = skipped_entries(&result.expect_err("the archive is listed"));
+        assert_eq!(asked, [archive_path.clone(), archive_path.clone()]);
+        let [(path, message)] = skipped.as_slice() else {
+            panic!("expected the archive alone: {skipped:?}");
+        };
+        assert_eq!(path, &archive_path);
+        assert!(!message.starts_with("b: "), "{message}");
+        assert!(!dir.path().join("late").exists(), "a folder was left");
+        Ok(())
+    }
+
+    // A skipped entry that a link in the archive leads outside the extracted folder removes
+    // nothing there: not a file that stood there (zip), nor one saved there while the question
+    // was open (tar).
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_skipped_entry_never_removes_a_file_outside_the_extracted_folder() -> io::Result<()> {
+        for name in ["outside.zip", "outside.tar"] {
+            let dir = empty_fs()?;
+            let outside = dir.path().join("elsewhere");
+            fs::create_dir(&outside)?;
+            let mine = outside.join("f.txt");
+            let archive_path = dir.path().join(name);
+            if name.ends_with(".zip") {
+                fs::write(&mine, b"mine")?;
+                let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path)?);
+                let options = zip::write::SimpleFileOptions::default();
+                archive.add_symlink("link", outside.to_string_lossy(), options)?;
+                archive.add_symlink("link/f.txt", "anything", options)?;
+                archive.finish()?;
+            } else {
+                let mut archive = tar::Builder::new(Vec::new());
+                let mut link = tar::Header::new_gnu();
+                link.set_entry_type(tar::EntryType::Symlink);
+                link.set_size(0);
+                archive.append_link(&mut link, "link", &outside)?;
+                let mut file = tar::Header::new_gnu();
+                file.set_size(3);
+                file.set_mode(0o644);
+                file.set_cksum();
+                archive.append_data(&mut file, "link/f.txt", &b"new"[..])?;
+                fs::write(&archive_path, archive.into_inner()?)?;
+            }
+            let to = dir.path().join("out");
+            fs::create_dir(&to)?;
+            let saved = mine.clone();
+            let (result, asked) = perform_asking(
+                Operation::Extract {
+                    paths: Box::new([archive_path]),
+                    to,
+                    password: None,
+                },
+                Controller::default(),
+                move |_| {
+                    if !saved.exists() {
+                        fs::write(&saved, b"mine").expect("a file saved meanwhile");
+                    }
+                    ErrorResolution::Skip(false)
+                },
+            )
+            .await;
+
+            assert!(result.is_err(), "{name}: the entry is listed");
+            assert_eq!(asked, 1, "{name}");
+            assert_eq!(fs::read_to_string(&mine)?, "mine", "{name}");
+        }
+        Ok(())
+    }
+
+    // A compressed tar cut inside an entry asks one question, about the archive, and leaves no
+    // folder, as a plain tar does.
+    #[test(compio::test)]
+    async fn a_compressed_tar_cut_inside_an_entry_asks_about_the_archive_only() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("cut.tar.gz");
+        tar_of(
+            &archive_path,
+            &[("one.txt", &noise(200_000)), ("two.txt", "y")],
+        )?;
+        gzip_in_place(&archive_path)?;
+        let bytes = fs::read(&archive_path)?;
+        fs::write(&archive_path, &bytes[..bytes.len() / 2])?;
+
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path.clone()]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let skipped = skipped_entries(&result.expect_err("the archive is skipped"));
+        assert_eq!(asked, [archive_path]);
+        assert_eq!(skipped.len(), 1);
+        assert!(!skipped[0].1.starts_with("one.txt: "), "{}", skipped[0].1);
+        assert!(!dir.path().join("cut").exists(), "a folder was left");
+        Ok(())
+    }
+
+    // A hard link to an entry that was skipped fails on its own and is asked about as an entry;
+    // it does not fail its archive.
+    #[test(compio::test)]
+    async fn a_hard_link_to_a_skipped_entry_is_asked_about_as_an_entry() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("linked.tar");
+        {
+            let mut archive = tar::Builder::new(Vec::new());
+            for (name, content) in BLOCKED {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                archive.append_data(&mut header, name, content.as_bytes())?;
+            }
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Link);
+            link.set_size(0);
+            archive.append_link(&mut link, "h", "b")?;
+            fs::write(&archive_path, archive.into_inner()?)?;
+        }
+
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let skipped = skipped_entries(&result.expect_err("the entries are listed"));
+        assert_eq!(asked.len(), 2, "{skipped:?}");
+        assert!(
+            skipped[0].1.starts_with("b: ") && skipped[1].1.starts_with("h: "),
+            "{skipped:?}"
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("linked/c.txt"))?, "c");
+        Ok(())
+    }
+
+    // A zip that skipped an entry still gives its folders their modes.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_zip_that_skipped_an_entry_keeps_its_folder_modes() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("modes.zip");
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path)?);
+            let options = zip::write::SimpleFileOptions::default();
+            archive.add_directory("kept/", options.unix_permissions(0o750))?;
+            for (name, content) in BLOCKED {
+                archive.start_file(*name, options)?;
+                archive.write_all(content.as_bytes())?;
+            }
+            archive.finish()?;
+        }
+
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(asked.len(), 1);
+        let mode = fs::metadata(dir.path().join("modes/kept"))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o750);
+        Ok(())
+    }
+
+    // A tar is extracted as `tar::Archive::unpack` extracts it: the same entries, kinds, modes,
+    // link targets and file times.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_tar_is_extracted_as_tar_itself_unpacks_it() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = empty_fs()?;
+        let archive_path = dir.path().join("same.tar");
+        {
+            let mut archive = tar::Builder::new(Vec::new());
+            let entries: [(&str, tar::EntryType, u32, &[u8], Option<&str>); 6] = [
+                ("ro/", tar::EntryType::Directory, 0o555, b"", None),
+                ("ro/sub/", tar::EntryType::Directory, 0o700, b"", None),
+                ("ro/sub/f.txt", tar::EntryType::Regular, 0o640, b"f", None),
+                ("x.sh", tar::EntryType::Regular, 0o755, b"#!", None),
+                ("s", tar::EntryType::Symlink, 0o777, b"", Some("x.sh")),
+                ("h", tar::EntryType::Link, 0o644, b"", Some("x.sh")),
+            ];
+            for (name, kind, mode, data, target) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_mode(mode);
+                header.set_mtime(1_000_000_000);
+                header.set_size(data.len() as u64);
+                match target {
+                    Some(target) => archive.append_link(&mut header, name, target)?,
+                    None => {
+                        header.set_cksum();
+                        archive.append_data(&mut header, name, data)?;
+                    }
+                }
+            }
+            fs::write(&archive_path, archive.into_inner()?)?;
+        }
+        let expected = dir.path().join("expected");
+        tar::Archive::new(fs::File::open(&archive_path)?).unpack(&expected)?;
+
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: Box::new([archive_path]),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        result.expect("extracted");
+        assert!(asked.is_empty(), "{asked:?}");
+
+        let actual = dir.path().join("same");
+        let describe =
+            |root: &Path| -> io::Result<Vec<(PathBuf, u32, Option<i64>, Option<PathBuf>)>> {
+                let mut found = Vec::new();
+                for entry in walkdir::WalkDir::new(root).min_depth(1).sort_by_file_name() {
+                    let path = entry?.into_path();
+                    let metadata = fs::symlink_metadata(&path)?;
+                    let link = if metadata.file_type().is_symlink() {
+                        Some(fs::read_link(&path)?)
+                    } else {
+                        None
+                    };
+                    // A folder's time is when its last entry was made, in either extract.
+                    let time = metadata.is_file().then(|| metadata.mtime());
+                    let name = path
+                        .strip_prefix(root)
+                        .expect("under its root")
+                        .to_path_buf();
+                    found.push((name, metadata.mode(), time, link));
+                }
+                Ok(found)
+            };
+        let (want, got) = (describe(&expected)?, describe(&actual)?);
+        for root in [&expected, &actual] {
+            fs::set_permissions(root.join("ro"), fs::Permissions::from_mode(0o755))?;
+        }
+        assert_eq!(got, want);
+        Ok(())
     }
 }

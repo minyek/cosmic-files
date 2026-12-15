@@ -51,12 +51,12 @@ fn item() -> PathBuf {
 #[test(compio::test)]
 async fn a_skipped_item_is_recorded_with_its_action() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, asked) = scripted(vec![ErrorResolution::Skip(false)]);
 
     let done = run_item(
         &controller,
-        &mut policy,
+        &policy,
         &on_error,
         &ItemAction::PermanentlyDelete,
         &item(),
@@ -78,13 +78,13 @@ async fn a_skipped_item_is_recorded_with_its_action() {
 #[test(compio::test)]
 async fn skip_with_apply_to_all_asks_once() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, asked) = scripted(vec![ErrorResolution::Skip(true)]);
 
     for name in ["a", "b", "c"] {
         let done = run_item(
             &controller,
-            &mut policy,
+            &policy,
             &on_error,
             &ItemAction::Delete,
             Path::new(name),
@@ -103,13 +103,13 @@ async fn skip_with_apply_to_all_asks_once() {
 #[test(compio::test)]
 async fn retry_runs_the_item_again_until_it_succeeds() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, asked) = scripted(vec![ErrorResolution::Retry]);
     let attempts = Cell::new(0);
 
     let done = run_item(
         &controller,
-        &mut policy,
+        &policy,
         &on_error,
         &ItemAction::Delete,
         &item(),
@@ -137,12 +137,12 @@ async fn retry_runs_the_item_again_until_it_succeeds() {
 #[test(compio::test)]
 async fn a_cancel_answer_ends_the_operation_cancelled() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, _) = scripted(vec![ErrorResolution::Cancel]);
 
     let result = run_item(
         &controller,
-        &mut policy,
+        &policy,
         &on_error,
         &ItemAction::Delete,
         &item(),
@@ -164,7 +164,7 @@ async fn a_cancel_made_while_asked_beats_the_answer() {
         ErrorResolution::DeletePermanently,
     ] {
         let controller = Controller::default();
-        let mut policy = ErrorPolicy::default();
+        let policy = ErrorPolicy::default();
         let cancelling = controller.clone();
         let on_error = answering(move |_| {
             cancelling.cancel();
@@ -174,7 +174,7 @@ async fn a_cancel_made_while_asked_beats_the_answer() {
 
         let result = run_item(
             &controller,
-            &mut policy,
+            &policy,
             &on_error,
             &ItemAction::Delete,
             &item(),
@@ -196,13 +196,13 @@ async fn a_cancel_made_while_asked_beats_the_answer() {
 #[test(compio::test)]
 async fn a_cancel_made_during_a_failing_attempt_asks_nothing() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, asked) = scripted(vec![ErrorResolution::Skip(false)]);
     let cancelling = controller.clone();
 
     let result = run_item(
         &controller,
-        &mut policy,
+        &policy,
         &on_error,
         &ItemAction::Delete,
         &item(),
@@ -222,7 +222,7 @@ async fn a_cancel_made_during_a_failing_attempt_asks_nothing() {
 #[test(compio::test)]
 async fn a_pause_made_while_asked_holds_the_answer_until_resume() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let pausing = controller.clone();
     let on_error = answering(move |_| {
         pausing.pause();
@@ -233,7 +233,7 @@ async fn a_pause_made_while_asked_holds_the_answer_until_resume() {
     let run = async {
         let done = run_item(
             &controller,
-            &mut policy,
+            &policy,
             &on_error,
             &ItemAction::Delete,
             &item(),
@@ -260,14 +260,14 @@ async fn a_pause_made_while_asked_holds_the_answer_until_resume() {
 #[test(compio::test)]
 async fn a_cancel_made_before_an_attempt_runs_nothing() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, asked) = scripted(Vec::new());
     let attempts = Cell::new(0);
     controller.cancel();
 
     let result = run_item(
         &controller,
-        &mut policy,
+        &policy,
         &on_error,
         &ItemAction::PermanentlyDelete,
         &item(),
@@ -287,7 +287,7 @@ async fn a_cancel_made_before_an_attempt_runs_nothing() {
 #[test(compio::test)]
 async fn a_pause_holds_the_next_attempt_until_resume() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, _) = scripted(Vec::new());
     let attempts = Cell::new(0);
     controller.pause();
@@ -295,7 +295,7 @@ async fn a_pause_holds_the_next_attempt_until_resume() {
 
     let run = run_item(
         &controller,
-        &mut policy,
+        &policy,
         &on_error,
         &ItemAction::Delete,
         &path,
@@ -404,13 +404,13 @@ fn retry_of_trash_operations_runs_only_the_skipped_item() {
 #[test(compio::test)]
 async fn delete_permanently_runs_the_item_again_for_good() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, asked) = scripted(vec![ErrorResolution::DeletePermanently]);
     let modes = RefCell::new(Vec::new());
 
     let done = run_item(
         &controller,
-        &mut policy,
+        &policy,
         &on_error,
         &ItemAction::Delete,
         &item(),
@@ -442,7 +442,7 @@ async fn delete_permanently_runs_the_item_again_for_good() {
 #[test(compio::test)]
 async fn a_failed_permanent_delete_is_skipped_as_a_permanent_delete() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, asked) = scripted(vec![
         ErrorResolution::DeletePermanently,
         ErrorResolution::Skip(false),
@@ -450,7 +450,7 @@ async fn a_failed_permanent_delete_is_skipped_as_a_permanent_delete() {
 
     let done = run_item(
         &controller,
-        &mut policy,
+        &policy,
         &on_error,
         &ItemAction::Delete,
         &item(),
@@ -470,13 +470,13 @@ async fn a_failed_permanent_delete_is_skipped_as_a_permanent_delete() {
 #[test(compio::test)]
 async fn delete_permanently_is_a_retry_for_any_other_action() {
     let controller = Controller::default();
-    let mut policy = ErrorPolicy::default();
+    let policy = ErrorPolicy::default();
     let (on_error, _) = scripted(vec![ErrorResolution::DeletePermanently]);
     let modes = RefCell::new(Vec::new());
 
     let done = run_item(
         &controller,
-        &mut policy,
+        &policy,
         &on_error,
         &ItemAction::Restore(trash_item("/trash/files/a", "/home/a")),
         &item(),
