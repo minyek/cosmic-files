@@ -106,6 +106,8 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 - Retrying an extract with a password extracts only the archive that needed it and those after it, and lists what was skipped before it; an archive whose name is not valid UTF-8 is extracted instead of silently ignored; and a pause pressed while an archive step fails is no longer lost. ([#111](https://github.com/minyek/cosmic-files/issues/111))
 - An operation that was paused when the window closed is resumed so that Files exits, and a failure or password dialog that was left when the window closed, shown or queued behind another, is notified. ([#112](https://github.com/minyek/cosmic-files/issues/112))
 - Compressing to a zip asks Retry, Skip or Cancel about a source whose name is not valid UTF-8 and leaves it out when skipped, instead of failing the whole archive. ([#118](https://github.com/minyek/cosmic-files/issues/118))
+- Restoring several items that were deleted from one path restores each of them, the newest at the path and the older ones beside it, instead of asking whether to replace the copy it just restored; and an item whose original folder was deleted is restored by making the folder again, while its drive is mounted there. ([#113](https://github.com/minyek/cosmic-files/issues/113))
+- The Replace dialog of a copy or move offers Keep both for a file or link, beside Replace, Skip and Cancel; it answers that one conflict, so it cannot be pressed while Apply to all is ticked. ([#113](https://github.com/minyek/cosmic-files/issues/113))
 - With the window closed, Files exits and closes its in-progress notification once the last operation ends, also when the notification appeared after the operation ended or could not be shown. ([#81](https://github.com/minyek/cosmic-files/issues/81))
 - A move cancelled from the progress panel or the item error dialog points the favorites of the sources it had already moved at their new place, as one cancelled in the Replace dialog does. ([#74](https://github.com/minyek/cosmic-files/issues/74))
 - A new file never empties an existing file of the same name: it fails and leaves it as it was. ([#84](https://github.com/minyek/cosmic-files/issues/84))
@@ -116,6 +118,11 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 - A move onto a drive that cannot refuse to replace a file (NFS, and FUSE drives such as rclone mounts) asks too when another program creates a file or folder at the destination while the move runs: it takes the name first and then renames over it. A program that writes into that name, or renames its own file or an empty folder onto it, in the instant between those two steps still loses it; on an rclone mount, which moves a folder onto the taken name file by file, so does a program that creates a file in that folder, under a name the moved folder also holds, while the folder moves. ([#80](https://github.com/minyek/cosmic-files/issues/80))
 - Moving two items with the same name into one folder asks before the second replaces the first, and a move asks when another program creates a file or folder at its destination while it runs. ([#73](https://github.com/minyek/cosmic-files/issues/73))
 - A delete that skipped some items offers Undo for the ones it moved to the Trash once the dialog listing the skipped items, and any dialog waiting behind it, has closed, and Undo restores the item that delete trashed, not an older one from the same place. ([#79](https://github.com/minyek/cosmic-files/issues/79))
+
+### Known limits
+
+- Two restores running at once each guard only what they put back themselves: Replace for all in one can replace an item the other has just restored. ([#113](https://github.com/minyek/cosmic-files/issues/113))
+- Replace for all in a restore recognises what it put back by path and by device and inode, so a folder mounted at a second place (a bind mount) hides it: reached through the other mount, an item it put back can be replaced without a question. ([#113](https://github.com/minyek/cosmic-files/issues/113))
 
 ### New features and improvements
 
