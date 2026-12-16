@@ -1258,17 +1258,81 @@ fn expand_sources(sources: &[PathBuf]) -> Vec<PathBuf> {
     paths
 }
 
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The sources of a compress, each once and without any that another source holds: the folder
+/// that holds it brings it into the archive already.
+fn outermost_sources(sources: &[PathBuf]) -> Vec<PathBuf> {
+    let all: HashSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    let mut seen = HashSet::new();
+    sources
+        .iter()
+        .filter(|source| {
+            !source
+                .ancestors()
+                .skip(1)
+                .any(|folder| all.contains(folder))
+        })
+        .filter(|source| seen.insert(source.as_path()))
+        .cloned()
+        .collect()
+}
+
+/// The name of the entry that `path` becomes in an archive made in `folder` of `sources`, none
+/// of which holds another: its path below `folder` when its source is in that folder, as a
+/// selection from one folder is named, and otherwise its path below its source's own folder, so
+/// that a source from another folder (a Recents or search selection) sits at the archive's top.
+fn entry_name(folder: Option<&Path>, sources: &HashSet<PathBuf>, path: &Path) -> Option<PathBuf> {
+    let source = path
+        .ancestors()
+        .find(|ancestor| sources.contains(*ancestor))?;
+    let base = match folder {
+        Some(folder) if source != folder && source.starts_with(folder) => folder,
+        _ => source.parent()?,
+    };
+    path.strip_prefix(base).ok().map(Path::to_path_buf)
+}
+
+/// The entry names that the sources of an archive have taken: each source's own entry, and each
+/// folder that one of them is in.
+#[derive(Default)]
+struct TakenNames {
+    sources: HashSet<PathBuf>,
+    folders: HashSet<PathBuf>,
+}
+
+impl TakenNames {
+    /// Takes `entry`, the entry of a source, unless an earlier source's entry has its name, holds it
+    /// or is in it; then gives the name that clashes. One name is one entry, and a file cannot
+    /// also be the folder of another entry.
+    fn take(&mut self, entry: &Path) -> Result<(), PathBuf> {
+        if let Some(name) = entry.ancestors().find(|name| self.sources.contains(*name)) {
+            return Err(name.to_path_buf());
+        }
+        if self.folders.contains(entry) {
+            return Err(entry.to_path_buf());
+        }
+        self.folders
+            .extend(entry.ancestors().skip(1).map(Path::to_path_buf));
+        self.sources.insert(entry.to_path_buf());
+        Ok(())
+    }
+}
+
 /// Whether `path` can be read into an archive, through a symbolic link as the archive's writer
 /// reads it: a file opens and a folder lists. Neither writer can archive anything else. A zip also
-/// needs the path below `relative_root` to be the UTF-8 name of an entry, which a tar names with
-/// the bytes of the path.
+/// needs the entry's name to be UTF-8, which a tar names with the bytes of the path.
 fn check_archivable(
     path: &Path,
     archive_type: crate::app::ArchiveType,
-    relative_root: Option<&Path>,
+    entry: Option<&Path>,
 ) -> io::Result<()> {
     if archive_type == crate::app::ArchiveType::Zip
-        && let Some(relative) = relative_root.and_then(|root| path.strip_prefix(root).ok())
+        && let Some(relative) = entry
         && relative.to_str().is_none()
     {
         return Err(io::Error::new(
@@ -2070,30 +2134,80 @@ impl Operation {
             } => {
                 let controller_c = controller.clone();
                 let sources = paths;
+                let outermost = outermost_sources(&sources);
+                let named = Arc::new(outermost.iter().cloned().collect::<HashSet<_>>());
+                let folder = to.parent().map(Path::to_path_buf);
+                // The items whose last attempt failed, of which one the user skipped takes what is
+                // under it with it, unasked; and the entry names taken.
+                let failed = Arc::new(std::sync::Mutex::new(HashSet::<PathBuf>::new()));
+                let taken = Arc::new(std::sync::Mutex::new(TakenNames::default()));
                 let run = {
                     let msg_tx = msg_tx.clone();
                     let controller = controller.clone();
-                    let sources = sources.clone();
-                    let relative_root = to.parent().map(Path::to_path_buf);
+                    let named = Arc::clone(&named);
+                    let folder = folder.clone();
+                    let failed = Arc::clone(&failed);
+                    let taken = Arc::clone(&taken);
                     compio::runtime::spawn(async move {
                         run_items(
-                            expand_sources(&sources),
+                            expand_sources(&outermost),
                             &controller,
                             ask_through(msg_tx),
                             |path| (ItemAction::Compress, path.clone()),
                             |path, _| {
-                                let relative_root = relative_root.clone();
+                                let named = Arc::clone(&named);
+                                let folder = folder.clone();
+                                let failed = Arc::clone(&failed);
+                                let taken = Arc::clone(&taken);
                                 async move {
-                                    compio::runtime::spawn_blocking(move || {
+                                    {
+                                        let mut failed = lock(&failed);
+                                        // An item attempted again is not skipped.
+                                        failed.remove(&path);
+                                        if path
+                                            .ancestors()
+                                            .skip(1)
+                                            .any(|above| failed.contains(above))
+                                        {
+                                            return Ok(());
+                                        }
+                                    }
+                                    let entry = entry_name(folder.as_deref(), &named, &path);
+                                    let archive_path = path.clone();
+                                    let checked = compio::runtime::spawn_blocking(move || {
                                         check_archivable(
-                                            &path,
+                                            &archive_path,
                                             archive_type,
-                                            relative_root.as_deref(),
+                                            entry.as_deref(),
                                         )
+                                        .map(|()| entry)
                                     })
                                     .await
-                                    .map_err(join_failure)?
-                                    .map_err(Box::<dyn Error>::from)
+                                    .map_err(join_failure)?;
+                                    let refusal = match checked {
+                                        // Only a source's own entry is checked: what is under a
+                                        // source is named below that entry, which no other
+                                        // source's entry has, holds or is in.
+                                        Ok(Some(entry)) if named.contains(&path) => lock(&taken)
+                                            .take(&entry)
+                                            .err()
+                                            .map(|name| {
+                                                io::Error::new(
+                                                    io::ErrorKind::AlreadyExists,
+                                                    format!(
+                                                        "an item named {} is already in the archive",
+                                                        name.display()
+                                                    ),
+                                                )
+                                            }),
+                                        Ok(_) => None,
+                                        Err(err) => Some(err),
+                                    };
+                                    let Some(err) = refusal else {
+                                        return Ok(());
+                                    };
+                                    lock(&failed).insert(path);
+                                    Err(Box::<dyn Error>::from(err))
                                 }
                             },
                         )
@@ -2102,20 +2216,15 @@ impl Operation {
                     .await
                     .map_err(operation_error_from_join)??
                 };
-                let (paths, failures) = (run.done, run.failures);
+                let (mut paths, failures) = (run.done, run.failures);
+                let failed = std::mem::take(&mut *lock(&failed));
+                paths.retain(|path| !path.ancestors().skip(1).any(|above| failed.contains(above)));
                 let selection = if paths.is_empty() && !failures.is_empty() {
                     OperationSelection::default()
                 } else {
                     compio::runtime::spawn_blocking(
                         move || -> Result<OperationSelection, OperationError> {
                             let controller = controller_c;
-                            let Some(relative_root) = to.parent() else {
-                                return Err(OperationError::from_err(
-                                    format!("path {} has no parent directory", to.display()),
-                                    &controller,
-                                ));
-                            };
-
                             let op_sel = OperationSelection {
                                 deleted: Vec::new(),
                                 ignored: sources,
@@ -2147,9 +2256,16 @@ impl Operation {
                                         controller.set_progress((i as f32) / total_paths as f32);
 
                                         let relative_path =
-                                            path.strip_prefix(relative_root).map_err(|e| {
-                                                OperationError::from_err(e, &controller)
-                                            })?;
+                                            entry_name(folder.as_deref(), &named, path)
+                                                .ok_or_else(|| {
+                                                    OperationError::from_err(
+                                                        format!(
+                                                            "{} is not under a source",
+                                                            path.display()
+                                                        ),
+                                                        &controller,
+                                                    )
+                                                })?;
                                         archive
                                             .append_path_with_name(path, relative_path)
                                             .map_err(|e| {
@@ -2187,9 +2303,16 @@ impl Operation {
                                             );
                                         }
                                         let relative_path =
-                                            path.strip_prefix(relative_root).map_err(|e| {
-                                                OperationError::from_err(e, &controller)
-                                            })?;
+                                            entry_name(folder.as_deref(), &named, path)
+                                                .ok_or_else(|| {
+                                                    OperationError::from_err(
+                                                        format!(
+                                                            "{} is not under a source",
+                                                            path.display()
+                                                        ),
+                                                        &controller,
+                                                    )
+                                                })?;
                                         let relative_path =
                                         relative_path.to_str().ok_or_else(|| {
                                             let message = format!(
@@ -7521,6 +7644,400 @@ mod tests {
         .await;
         let names = archive_names(archive_type, &target)?;
         Ok((result, asked, bad, names))
+    }
+
+    // Sources from different folders are all compressed, each at the archive's top under its own
+    // name: the archive is not placed relative to the first source's folder alone.
+    async fn compress_sources_from_two_folders(
+        archive_type: crate::app::ArchiveType,
+    ) -> io::Result<()> {
+        let dir = empty_fs()?;
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        fs::create_dir(&one)?;
+        fs::create_dir_all(two.join("folder"))?;
+        fs::write(one.join("a.txt"), b"a")?;
+        fs::write(two.join("b.txt"), b"b")?;
+        fs::write(two.join("folder").join("c.txt"), b"c")?;
+        let target = one.join(format!("archive{}", archive_type.extension()));
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![one.join("a.txt"), two.join("b.txt"), two.join("folder")],
+                to: target.clone(),
+                archive_type,
+                password: None,
+            },
+            ErrorResolution::Cancel,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(asked.is_empty(), "asked about {asked:?}");
+        let mut names = archive_names(archive_type, &target)?;
+        names.sort();
+        let names: Vec<_> = names.iter().map(|n| n.trim_end_matches('/')).collect();
+        assert_eq!(names, ["a.txt", "b.txt", "folder", "folder/c.txt"]);
+        Ok(())
+    }
+
+    #[test(compio::test)]
+    async fn zip_compresses_sources_from_two_folders() -> io::Result<()> {
+        compress_sources_from_two_folders(crate::app::ArchiveType::Zip).await
+    }
+
+    #[test(compio::test)]
+    async fn tgz_compresses_sources_from_two_folders() -> io::Result<()> {
+        compress_sources_from_two_folders(crate::app::ArchiveType::Tgz).await
+    }
+
+    // Two sources of one name from different folders cannot both be an entry: the second is asked
+    // about, and skipped it leaves the archive of the rest.
+    #[test(compio::test)]
+    async fn compress_asks_about_a_source_whose_name_is_taken() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        fs::create_dir(&one)?;
+        fs::create_dir(&two)?;
+        fs::write(one.join("a.txt"), b"first")?;
+        fs::write(two.join("a.txt"), b"second")?;
+        let target = one.join("archive.zip");
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![one.join("a.txt"), two.join("a.txt")],
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        assert_eq!(asked, [two.join("a.txt")]);
+        assert!(matches!(
+            result,
+            Err(OperationError {
+                kind: OperationErrorType::Skipped { .. }
+            })
+        ));
+        assert_eq!(
+            archive_names(crate::app::ArchiveType::Zip, &target)?,
+            ["a.txt"]
+        );
+        Ok(())
+    }
+
+    // A folder that a zip cannot name is asked about once: skipping it leaves out what is under
+    // it, which is not asked about again.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_folder_a_zip_cannot_name_is_asked_about_once() -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = empty_fs()?;
+        let folder = dir.path().join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("one.txt"), b"1")?;
+        fs::write(folder.join("two.txt"), b"2")?;
+        fs::write(dir.path().join("kept.txt"), b"kept")?;
+        let target = dir.path().join("archive.zip");
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![folder.clone(), dir.path().join("kept.txt")],
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        assert_eq!(asked, [folder.clone()]);
+        assert_eq!(
+            skipped_paths(&result.expect_err("the skipped folder is listed")),
+            [folder]
+        );
+        assert_eq!(
+            archive_names(crate::app::ArchiveType::Zip, &target)?,
+            ["kept.txt"]
+        );
+        Ok(())
+    }
+
+    // Sources in a folder below the archive's keep their path below it, as a selection from one
+    // folder is named, so that two of one name in different folders are both archived.
+    #[test(compio::test)]
+    async fn compress_names_sources_below_the_archives_folder_by_their_path() -> io::Result<()> {
+        let dir = empty_fs()?;
+        fs::create_dir(dir.path().join("sub"))?;
+        fs::write(dir.path().join("a.txt"), b"top")?;
+        fs::write(dir.path().join("sub").join("a.txt"), b"below")?;
+        let target = dir.path().join("archive.zip");
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![
+                    dir.path().join("a.txt"),
+                    dir.path().join("sub").join("a.txt"),
+                ],
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            ErrorResolution::Cancel,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(asked.is_empty(), "asked about {asked:?}");
+        assert_eq!(
+            archive_names(crate::app::ArchiveType::Zip, &target)?,
+            ["a.txt", "sub/a.txt"]
+        );
+        Ok(())
+    }
+
+    // A source in a selected folder is archived once, within that folder, which brings it in: it
+    // is neither asked about as a second entry of its name nor put at the archive's top, whichever
+    // of the two is selected first, and so holds the archive as the Compress dialog places it.
+    async fn compress_a_folder_and_a_file_in_it(
+        archive_type: crate::app::ArchiveType,
+        file_first: bool,
+    ) -> io::Result<()> {
+        let dir = empty_fs()?;
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("x.txt"), b"x")?;
+        let (paths, at) = if file_first {
+            (vec![folder.join("x.txt"), folder.clone()], folder.clone())
+        } else {
+            (
+                vec![folder.clone(), folder.join("x.txt")],
+                dir.path().to_path_buf(),
+            )
+        };
+        let target = at.join(format!("archive{}", archive_type.extension()));
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths,
+                to: target.clone(),
+                archive_type,
+                password: None,
+            },
+            ErrorResolution::Cancel,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(asked.is_empty(), "asked about {asked:?}");
+        let names = archive_names(archive_type, &target)?;
+        let names: Vec<_> = names.iter().map(|n| n.trim_end_matches('/')).collect();
+        assert_eq!(names, ["folder", "folder/x.txt"]);
+        Ok(())
+    }
+
+    #[test(compio::test)]
+    async fn zip_compresses_a_file_and_the_folder_it_is_in() -> io::Result<()> {
+        compress_a_folder_and_a_file_in_it(crate::app::ArchiveType::Zip, true).await
+    }
+
+    #[test(compio::test)]
+    async fn tgz_compresses_a_folder_and_a_file_in_it() -> io::Result<()> {
+        compress_a_folder_and_a_file_in_it(crate::app::ArchiveType::Tgz, false).await
+    }
+
+    // Retry on a folder that a zip cannot name asks about it again, as about any item that still
+    // fails; only Skip leaves it out, and lists it.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn compress_asks_again_about_a_folder_a_zip_cannot_name_on_retry() -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = empty_fs()?;
+        let folder = dir.path().join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("one.txt"), b"1")?;
+        fs::write(dir.path().join("kept.txt"), b"kept")?;
+        let target = dir.path().join("archive.zip");
+        let mut asked = Vec::new();
+        let (result, _) = perform_asking(
+            Operation::Compress {
+                paths: vec![folder.clone(), dir.path().join("kept.txt")],
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            Controller::default(),
+            |failure| {
+                asked.push(failure.path.clone());
+                if asked.len() == 1 {
+                    ErrorResolution::Retry
+                } else {
+                    ErrorResolution::Skip(false)
+                }
+            },
+        )
+        .await;
+        assert_eq!(asked, [folder.clone(), folder.clone()]);
+        assert_eq!(
+            skipped_paths(&result.expect_err("the skipped folder is listed")),
+            [folder]
+        );
+        assert_eq!(
+            archive_names(crate::app::ArchiveType::Zip, &target)?,
+            ["kept.txt"]
+        );
+        Ok(())
+    }
+
+    // Skipping a folder whose name an earlier source took leaves out what is under it, unasked:
+    // none of it joins the earlier folder's entry.
+    #[test(compio::test)]
+    async fn compress_leaves_out_what_is_under_a_folder_whose_name_is_taken() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let one = dir.path().join("one").join("folder");
+        let two = dir.path().join("two").join("folder");
+        fs::create_dir_all(&one)?;
+        fs::create_dir_all(&two)?;
+        fs::write(one.join("x.txt"), b"first")?;
+        fs::write(two.join("x.txt"), b"second")?;
+        fs::write(two.join("y.txt"), b"second")?;
+        let target = dir.path().join("one").join("archive.zip");
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![one, two.clone()],
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        assert_eq!(asked, [two.clone()]);
+        assert_eq!(
+            skipped_paths(&result.expect_err("the skipped folder is listed")),
+            [two]
+        );
+        let mut names = archive_names(crate::app::ArchiveType::Zip, &target)?;
+        names.sort();
+        assert_eq!(names, ["folder/", "folder/x.txt"]);
+        Ok(())
+    }
+
+    // A source from another folder is asked about when its name is that of a folder an earlier
+    // source is in, and so is a source in a folder that an earlier source from another folder is
+    // named as: a name is one entry, and a file cannot also be a folder. Sources in one folder
+    // below the archive's are not asked about.
+    async fn compress_a_file_named_as_the_folder_of_other_sources(
+        outside_first: bool,
+    ) -> io::Result<()> {
+        let dir = empty_fs()?;
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(a.join("sub"))?;
+        fs::create_dir_all(&b)?;
+        fs::write(a.join("first.txt"), b"first")?;
+        fs::write(a.join("sub").join("w.txt"), b"w")?;
+        fs::write(a.join("sub").join("x.txt"), b"x")?;
+        fs::write(b.join("sub"), b"a file")?;
+        let inside = vec![a.join("sub").join("w.txt"), a.join("sub").join("x.txt")];
+        let (paths, expected_asked, expected_names) = if outside_first {
+            (
+                [vec![a.join("first.txt"), b.join("sub")], inside.clone()].concat(),
+                inside,
+                vec!["first.txt", "sub"],
+            )
+        } else {
+            (
+                [vec![a.join("first.txt")], inside, vec![b.join("sub")]].concat(),
+                vec![b.join("sub")],
+                vec!["first.txt", "sub/w.txt", "sub/x.txt"],
+            )
+        };
+        let target = a.join("archive.zip");
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths,
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+        assert_eq!(asked, expected_asked, "{result:?}");
+        let mut names = archive_names(crate::app::ArchiveType::Zip, &target)?;
+        names.sort();
+        assert_eq!(names, expected_names);
+        Ok(())
+    }
+
+    #[test(compio::test)]
+    async fn compress_asks_about_a_file_named_as_the_folder_of_earlier_sources() -> io::Result<()> {
+        compress_a_file_named_as_the_folder_of_other_sources(false).await
+    }
+
+    #[test(compio::test)]
+    async fn compress_asks_about_sources_in_a_folder_an_earlier_file_is_named_as() -> io::Result<()>
+    {
+        compress_a_file_named_as_the_folder_of_other_sources(true).await
+    }
+
+    // The sources of a compress keep their order, each once, without any that a selected folder
+    // holds.
+    #[test]
+    fn outermost_sources_drops_repeated_and_held_sources() {
+        let (f, g) = (PathBuf::from("/s/f"), PathBuf::from("/s/g"));
+        assert_eq!(
+            super::outermost_sources(&[f.join("x"), f.clone(), g.clone(), f.join("x"), f.clone()]),
+            [f, g]
+        );
+    }
+
+    // A folder whose failure is gone when the user answers Retry is archived with what is under
+    // it: only a folder skipped after its last attempt takes its contents with it.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn compress_keeps_what_is_under_a_folder_archived_on_retry() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("x.txt"), b"x")?;
+        let bad = dir.path().join("bad");
+        dangling_link(&bad)?;
+        let target = dir.path().join("archive.zip");
+        let mut asked = Vec::new();
+        let (result, _) = perform_asking(
+            Operation::Compress {
+                paths: vec![bad.clone(), folder.clone()],
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            Controller::default(),
+            |failure| {
+                asked.push(failure.path.clone());
+                // The folder, listed already, fails its check until the user answers about it. A
+                // question after that answer is skipped, so that a regression fails the test
+                // rather than retrying for ever.
+                if failure.path == bad {
+                    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000))
+                        .expect("the folder's permissions are set");
+                    assert!(
+                        fs::read_dir(&folder).is_err(),
+                        "the test needs a user whose access file permissions limit"
+                    );
+                    ErrorResolution::Skip(false)
+                } else {
+                    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))
+                        .expect("the folder's permissions are set");
+                    if asked.len() == 2 {
+                        ErrorResolution::Retry
+                    } else {
+                        ErrorResolution::Skip(false)
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(asked, [bad.clone(), folder]);
+        assert_eq!(
+            skipped_paths(&result.expect_err("the skipped link is listed")),
+            [bad]
+        );
+        let mut names = archive_names(crate::app::ArchiveType::Zip, &target)?;
+        names.sort();
+        assert_eq!(names, ["folder/", "folder/x.txt"]);
+        Ok(())
     }
 
     // An entry that the archive's writer cannot read, though it can be listed, is asked about
