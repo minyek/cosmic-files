@@ -2467,6 +2467,15 @@ impl App {
             Message::DesktopDialogs(show) => {
                 if matches!(self.mode, Mode::Desktop) {
                     if show {
+                        // A dialog window still listed is open or opening, or is closing and
+                        // opens again when its close arrives with dialogs still queued.
+                        if self
+                            .windows
+                            .values()
+                            .any(|window| matches!(window.kind, WindowKind::Dialogs(_)))
+                        {
+                            return Task::none();
+                        }
                         //TODO: would it be better to make this a layer surface?
                         let mut settings = window::Settings {
                             decorations: false,
@@ -3684,10 +3693,15 @@ impl App {
                 if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
                     match dialog_page {
                         DialogPage::Replace { tx, .. } => {
-                            let tasks = vec![Task::future(async move {
-                                let _ = tx.send(replace_result).await;
-                                cosmic::action::none()
-                            })];
+                            // The task of the pop hides the desktop's dialog window with the
+                            // last dialog.
+                            let tasks = vec![
+                                task,
+                                Task::future(async move {
+                                    let _ = tx.send(replace_result).await;
+                                    cosmic::action::none()
+                                }),
+                            ];
                             return Task::batch(tasks);
                         }
                         other => {
@@ -4363,7 +4377,16 @@ impl App {
                 }
             }
             Message::WindowCloseRequested(id) => {
+                let was_dialog_window = self
+                    .windows
+                    .get(&id)
+                    .is_some_and(|window| matches!(window.kind, WindowKind::Dialogs(_)));
                 self.remove_window(&id);
+                // A dialog window that the compositor closed leaves its dialogs unanswered: the
+                // window opens again for them, unless another is still open.
+                if was_dialog_window && self.dialog_pages.front().is_some() {
+                    return self.update(Message::DesktopDialogs(true));
+                }
             }
             Message::WindowMaximize(id, maximized) => {
                 return window::maximize(id, maximized);
@@ -9301,6 +9324,212 @@ mod tests {
     fn starts_exit(app: &mut super::App) -> bool {
         use cosmic::Application;
         cosmic::iced::runtime::task::into_stream(app.update(super::Message::MaybeExit)).is_some()
+    }
+
+    /// Every application message that `task` outputs.
+    async fn task_messages(task: super::Task<super::Message>) -> Vec<super::Message> {
+        use cosmic::iced::futures::StreamExt;
+        let mut messages = Vec::new();
+        if let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) {
+            while let Some(action) = stream.next().await {
+                if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) = action
+                {
+                    messages.push(message);
+                }
+            }
+        }
+        messages
+    }
+
+    fn replace_question(
+        file: &Path,
+        tx: tokio::sync::mpsc::Sender<crate::operation::ReplaceResult>,
+    ) -> super::DialogPage {
+        let item = || {
+            Box::new(
+                crate::item::item_from_path(file, crate::config::IconSizes::default()).unwrap(),
+            )
+        };
+        super::DialogPage::Replace {
+            from: item(),
+            to: item(),
+            multiple: false,
+            keep_both: false,
+            apply_to_all: false,
+            conflict_count: 1,
+            tx,
+        }
+    }
+
+    // The Replace answer returns the task that hides the dialog window of the desktop with the
+    // last dialog, as the other answers do.
+    #[tokio::test]
+    async fn the_last_replace_answer_hides_the_desktops_dialog_window() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"a")?;
+        let mut app = test_app(&dir);
+        app.mode = super::Mode::Desktop;
+        let (tx, _answers) = tokio::sync::mpsc::channel(1);
+        let _ = app.update(super::Message::DialogPush(
+            replace_question(&file, tx),
+            None,
+        ));
+
+        let task = app.update(super::Message::ReplaceResult(
+            crate::operation::ReplaceResult::Cancel,
+        ));
+
+        assert!(
+            task_messages(task)
+                .await
+                .iter()
+                .any(|message| matches!(message, super::Message::DesktopDialogs(false))),
+            "the dialog window stays open"
+        );
+        Ok(())
+    }
+
+    // A dialog window that the compositor closes while dialogs are queued opens again for them;
+    // with no dialog left it stays closed.
+    #[tokio::test]
+    async fn a_dialog_window_the_compositor_closes_opens_again_for_its_dialogs()
+    -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.mode = super::Mode::Desktop;
+        let window = cosmic::iced::window::Id::unique();
+        app.windows.insert(
+            window,
+            super::Window::new(super::WindowKind::Dialogs(cosmic::widget::Id::unique())),
+        );
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::EmptyTrash,
+            None,
+        ));
+
+        let task = app.update(super::Message::WindowCloseRequested(window));
+        assert!(!app.windows.contains_key(&window));
+        let opened = app
+            .windows
+            .values()
+            .any(|window| matches!(window.kind, super::WindowKind::Dialogs(_)));
+        assert!(opened, "the dialog has no window");
+        drop(task);
+
+        // With another dialog window still open, none opens.
+        let other = cosmic::iced::window::Id::unique();
+        app.windows.insert(
+            other,
+            super::Window::new(super::WindowKind::Dialogs(cosmic::widget::Id::unique())),
+        );
+        let before = app.windows.len();
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::EmptyTrash,
+            None,
+        ));
+        let current = *app
+            .windows
+            .iter()
+            .find(|(id, window)| {
+                **id != other && matches!(window.kind, super::WindowKind::Dialogs(_))
+            })
+            .map(|(id, _)| id)
+            .unwrap();
+        let _ = app.update(super::Message::WindowCloseRequested(current));
+        assert_eq!(
+            app.windows.len(),
+            before - 1,
+            "a second dialog window opened"
+        );
+        let _ = app.update(super::Message::WindowCloseRequested(other));
+        let _ = app.update(super::Message::DialogCancel);
+        let _ = app.update(super::Message::DialogCancel);
+        let window = *app
+            .windows
+            .iter()
+            .find(|(_, window)| matches!(window.kind, super::WindowKind::Dialogs(_)))
+            .map(|(id, _)| id)
+            .unwrap();
+        let _ = app.update(super::Message::WindowCloseRequested(window));
+        assert!(
+            !app.windows
+                .values()
+                .any(|window| matches!(window.kind, super::WindowKind::Dialogs(_))),
+            "a window opened for no dialog"
+        );
+        Ok(())
+    }
+
+    // A dialog that arrives while the window of the last answer is closing opens in one window,
+    // whether the close of the old window or the open that its push asks for is handled first.
+    #[tokio::test]
+    async fn a_dialog_that_arrives_while_its_window_closes_opens_in_one_window()
+    -> std::io::Result<()> {
+        use cosmic::Application;
+        for close_first in [true, false] {
+            let dir = tempfile::TempDir::new()?;
+            let mut app = test_app(&dir);
+            app.mode = super::Mode::Desktop;
+            let closing = cosmic::iced::window::Id::unique();
+            app.windows.insert(
+                closing,
+                super::Window::new(super::WindowKind::Dialogs(cosmic::widget::Id::unique())),
+            );
+            let _ = app.update(super::Message::DesktopDialogs(false));
+            let open = app.update(super::Message::DialogPush(
+                super::DialogPage::EmptyTrash,
+                None,
+            ));
+
+            if close_first {
+                let _ = app.update(super::Message::WindowCloseRequested(closing));
+            }
+            for message in task_messages(open).await {
+                let _ = app.update(message);
+            }
+            if !close_first {
+                let _ = app.update(super::Message::WindowCloseRequested(closing));
+            }
+
+            let windows = app
+                .windows
+                .values()
+                .filter(|window| matches!(window.kind, super::WindowKind::Dialogs(_)))
+                .count();
+            assert_eq!(windows, 1, "close handled first: {close_first}");
+        }
+        Ok(())
+    }
+
+    // Closing a desktop window that is not a dialog window opens no dialog window.
+    #[tokio::test]
+    async fn closing_another_desktop_window_opens_no_dialog_window() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.mode = super::Mode::Desktop;
+        let options = cosmic::iced::window::Id::unique();
+        app.windows.insert(
+            options,
+            super::Window::new(super::WindowKind::DesktopViewOptions),
+        );
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::EmptyTrash,
+            None,
+        ));
+
+        let _ = app.update(super::Message::WindowCloseRequested(options));
+
+        assert!(
+            !app.windows
+                .values()
+                .any(|window| matches!(window.kind, super::WindowKind::Dialogs(_))),
+            "a dialog window opened"
+        );
+        Ok(())
     }
 
     // The desktop has no window to close, so the end of its last operation never asks it to exit,
