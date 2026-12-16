@@ -14,7 +14,7 @@ use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
 use futures::{FutureExt, StreamExt};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::future::Future;
@@ -123,6 +123,8 @@ pub struct Context {
     on_error: Box<dyn OnError>,
     op_sel: OperationSelection,
     replace_result_opt: Option<ReplaceResult>,
+    /// The name that Keep both gave each source it put under another name.
+    kept_both: HashMap<PathBuf, PathBuf>,
     remaining_conflicts: usize,
     policy: ErrorPolicy,
     progress_interval: Duration,
@@ -151,6 +153,7 @@ impl Context {
             on_error: Box::new(|_failure| Box::pin(async { ErrorResolution::Cancel })),
             op_sel: OperationSelection::default(),
             replace_result_opt: None,
+            kept_both: HashMap::new(),
             remaining_conflicts: 0,
             policy: ErrorPolicy::default(),
             progress_interval: PROGRESS_INTERVAL,
@@ -304,14 +307,25 @@ impl Context {
 
             match flow {
                 OpFlow::Continue | OpFlow::Skip => {
+                    // A move's cleanup that ran has removed the source from where it was. One that
+                    // Keep both put under another name is reported with that name, at any depth:
+                    // its planned name, or that of a moved folder around it, holds another item.
+                    let kept_both = if op.is_cleanup && flow == OpFlow::Continue {
+                        self.kept_both.remove(&op.from)
+                    } else {
+                        None
+                    };
                     // The from path is ignored in the operation selection if it is a top level item
-                    if self.op_sel.ignored.contains(&op.from) {
+                    let top_level = self.op_sel.ignored.contains(&op.from);
+                    if let Some(to) = kept_both {
+                        self.op_sel.kept_both.push((op.from, to));
+                    } else if top_level && !op.is_cleanup {
                         // So add the to path to the selection
                         self.op_sel.selected.push(op.to);
-                        // A move's cleanup that ran has removed the source from where it was.
-                        if op.is_cleanup && flow == OpFlow::Continue {
-                            self.op_sel.moved.push(op.from);
-                        }
+                    } else if top_level && flow == OpFlow::Continue {
+                        // It selects nothing: its `to` is the name planned before a Keep both
+                        // could change it, and the op that wrote the item has selected it.
+                        self.op_sel.moved.push(op.from);
                     }
                 }
                 OpFlow::Cancelled => return Ok(OpFlow::Cancelled),
@@ -415,7 +429,11 @@ impl Context {
                 Ok(ControlFlow::Continue(op.to.clone()))
             }
             ReplaceResult::KeepBoth => match op.to.parent() {
-                Some(to_parent) => Ok(ControlFlow::Continue(copy_unique_path(&op.from, to_parent))),
+                Some(to_parent) => {
+                    let to = copy_unique_path(&op.from, to_parent);
+                    self.kept_both.insert(op.from.clone(), to.clone());
+                    Ok(ControlFlow::Continue(to))
+                }
                 None => Err(format!("failed to get parent of {}", op.to.display()).into()),
             },
             ReplaceResult::Skip(apply_to_all) => {
@@ -470,6 +488,15 @@ pub struct Op {
     pub is_cleanup: bool,
     /// Whether the running copy created `to`, so that only a copy that made it removes it.
     to_created: bool,
+}
+
+impl Op {
+    /// Whether a conflict at `to` can be answered by Keep both. A folder cannot: the ops under it
+    /// are planned with destinations under its name before any op runs, so a folder put under
+    /// another name would be filled through the link that holds its name.
+    pub fn offers_keep_both(&self) -> bool {
+        !matches!(self.kind, OpKind::Mkdir)
+    }
 }
 
 /// Whether `to` is on another device or mount than `from`, so that a hard link or rename between

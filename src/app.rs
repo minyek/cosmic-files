@@ -2026,7 +2026,11 @@ impl App {
                         commands.push(self.update_config());
                     }
                 } else if let Operation::Move { ref to, .. } = op {
-                    commands.push(self.follow_moved_favorites(&op_sel_pending.moved, to));
+                    commands.push(self.follow_moved_favorites(
+                        &op_sel_pending.moved,
+                        &op_sel_pending.kept_both,
+                        to,
+                    ));
                 }
 
                 if matches!(op, Operation::RemoveFromRecents { .. }) {
@@ -2066,7 +2070,11 @@ impl App {
                     Operation::Move { to, .. },
                 ) = (&err.kind, &op)
                 {
-                    tasks.push(self.follow_moved_favorites(&selection.moved, to));
+                    tasks.push(self.follow_moved_favorites(
+                        &selection.moved,
+                        &selection.kept_both,
+                        to,
+                    ));
                 }
                 // Only show dialog if not cancelled
                 if !controller.is_cancelled() {
@@ -2122,16 +2130,25 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Points the favorites under each moved source at its new place.
-    fn follow_moved_favorites<'a>(
+    /// Points the favorites under each moved source at its new place, and those under an item
+    /// that Keep both put under another name at that name.
+    fn follow_moved_favorites(
         &mut self,
-        sources: impl IntoIterator<Item = &'a PathBuf>,
+        sources: &[PathBuf],
+        kept_both: &[(PathBuf, PathBuf)],
         to: &Path,
     ) -> Task<Message> {
-        let path_changes: Box<[_]> = sources
-            .into_iter()
-            .filter_map(|from| from.file_name().map(|name| (from, to.join(name))))
-            .collect();
+        // An item that Keep both renamed comes first, since the first change that holds a
+        // favorite moves it, and the change of a moved folder around the item would point it at
+        // what holds its old name.
+        let path_changes: Box<[_]> =
+            kept_both
+                .iter()
+                .map(|(from, renamed)| (from.as_path(), renamed.clone()))
+                .chain(sources.iter().filter_map(|from| {
+                    from.file_name().map(|name| (from.as_path(), to.join(name)))
+                }))
+                .collect();
         if self.update_favorites(&path_changes) {
             self.update_config()
         } else {
@@ -7451,9 +7468,13 @@ impl Application for App {
                     );
                 if *multiple {
                     let dialog = if *keep_both {
+                        // Keep both answers this conflict only, so with Apply to all ticked it
+                        // cannot be pressed.
                         dialog.control(
-                            widget::button::standard(fl!("keep-both"))
-                                .on_press(Message::ReplaceResult(ReplaceResult::KeepBoth)),
+                            widget::button::standard(fl!("keep-both")).on_press_maybe(
+                                (!*apply_to_all)
+                                    .then_some(Message::ReplaceResult(ReplaceResult::KeepBoth)),
+                            ),
                         )
                     } else {
                         dialog
@@ -10594,6 +10615,72 @@ mod tests {
                 crate::config::Favorite::Path(PathBuf::from("/src/kept")),
             ]
         );
+        Ok(())
+    }
+
+    // A move, finished or cancelled, points the favorite of an item that Keep both put under
+    // another name at that name, also inside a folder it moved, whose other favorites follow the
+    // folder.
+    #[tokio::test]
+    async fn a_move_follows_the_favorite_of_an_item_kept_both_to_its_new_name()
+    -> std::io::Result<()> {
+        use cosmic::Application;
+        for cancelled in [false, true] {
+            let dir = tempfile::TempDir::new()?;
+            let mut app = test_app(&dir);
+            app.config.favorites = vec![
+                crate::config::Favorite::Path(PathBuf::from("/src/d/a.txt")),
+                crate::config::Favorite::Path(PathBuf::from("/src/d/b.txt")),
+                crate::config::Favorite::Path(PathBuf::from("/src/c.txt")),
+            ];
+            let id = 7;
+            let controller = Controller::default();
+            app.pending_operations.insert(
+                id,
+                (
+                    Operation::Move {
+                        paths: ["/src/d", "/src/c.txt"].map(PathBuf::from).into(),
+                        to: PathBuf::from("/dst"),
+                        cross_device_copy: false,
+                    },
+                    controller.clone(),
+                ),
+            );
+            let selection = OperationSelection {
+                moved: vec![PathBuf::from("/src/d")],
+                kept_both: vec![
+                    (
+                        PathBuf::from("/src/d/a.txt"),
+                        PathBuf::from("/dst/d/a (2).txt"),
+                    ),
+                    (PathBuf::from("/src/c.txt"), PathBuf::from("/dst/c (2).txt")),
+                ],
+                ..OperationSelection::default()
+            };
+            let message = if cancelled {
+                controller.cancel();
+                super::Message::PendingError(
+                    id,
+                    OperationError {
+                        kind: OperationErrorType::Cancelled { selection },
+                    },
+                )
+            } else {
+                super::Message::PendingComplete(id, selection)
+            };
+
+            let _ = app.update(message);
+
+            assert_eq!(
+                app.config.favorites,
+                [
+                    crate::config::Favorite::Path(PathBuf::from("/dst/d/a (2).txt")),
+                    crate::config::Favorite::Path(PathBuf::from("/dst/d/b.txt")),
+                    crate::config::Favorite::Path(PathBuf::from("/dst/c (2).txt")),
+                ],
+                "cancelled: {cancelled}"
+            );
+        }
         Ok(())
     }
 

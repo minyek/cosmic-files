@@ -1119,3 +1119,39 @@ async fn a_drag_out_of_a_linked_folder_onto_its_own_device_moves() -> io::Result
     assert!(skipped.is_empty() && asked.borrow().is_empty());
     Ok(())
 }
+
+// A move whose item Keep both put under another name, and that then fails and is skipped, reports
+// it neither as moved nor with that name: it is still in its source, and so is its favorite.
+#[cfg(unix)]
+#[test(compio::test)]
+async fn a_move_kept_both_then_skipped_reports_nothing_moved() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+    write_files(&src, &["a.txt"])?;
+    write_files(&dst, &["a.txt"])?;
+    // The name Keep both picks cannot be made in the destination.
+    let _mode = Mode::set(&dst, 0o555)?;
+    let asked = Asked::default();
+    let mut ctx = answering(Context::new(Controller::default()), &asked, |_| {
+        ErrorResolution::Skip(false)
+    })
+    .on_replace(|_op, _count| Box::pin(async { ReplaceResult::KeepBoth }));
+
+    let result = ctx
+        .recursive_copy_or_move([(src.join("a.txt"), dst.join("a.txt"))], MOVE)
+        .await;
+    let (selection, skipped) = ctx.into_outcome();
+
+    result.expect("a move whose failure was skipped ends");
+    assert_eq!(
+        skipped.len(),
+        1,
+        "the failed link was not skipped: {skipped:?}"
+    );
+    assert_eq!(fs::read(src.join("a.txt"))?, b"a.txt");
+    assert!(
+        selection.moved.is_empty() && selection.kept_both.is_empty(),
+        "an item left in its source was reported as moved: {selection:?}"
+    );
+    Ok(())
+}

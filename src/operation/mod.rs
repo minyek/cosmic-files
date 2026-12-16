@@ -398,6 +398,7 @@ fn restored_selection(placed: Vec<PathBuf>) -> OperationSelection {
         ignored: Vec::new(),
         selected: placed,
         moved: Vec::new(),
+        kept_both: Vec::new(),
     }
 }
 
@@ -444,14 +445,88 @@ fn set_aside(entry: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-/// Restores `item` of the Trash `B` to `dest`. With `replace`, what holds `dest` is set aside
-/// first, removed whole once the restore has succeeded, and put back if it fails, so that a failed
-/// restore never costs the user what was there.
+/// Makes the folders above `dest` that do not exist, so that an item whose folder was deleted can
+/// go back to its path, and returns each one it made with its identity. A folder is made only where
+/// the nearest existing folder is on the same device as the trashed copy: a trash holds the items
+/// of its own filesystem, so another device means the original filesystem is not mounted there
+/// now, and making the folders would fill the folder underneath its mount point. Nothing is made
+/// where the devices cannot be told. `trashed` finds the trashed copy, which can ask gvfs, so it is
+/// called only when a folder is missing.
+fn make_missing_folders(
+    trashed: impl FnOnce() -> Option<PathBuf>,
+    dest: &Path,
+) -> io::Result<Vec<(PathBuf, Identity)>> {
+    let Some(parent) = dest.parent() else {
+        return Ok(Vec::new());
+    };
+    let mut missing = Vec::new();
+    let mut existing = parent;
+    while fs::symlink_metadata(existing).is_err() {
+        missing.push(existing.to_path_buf());
+        match existing.parent() {
+            Some(above) => existing = above,
+            None => return Ok(Vec::new()),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let device = |path: &Path| identity_of(&fs::metadata(path).ok()?).map(|(device, _)| device);
+    let trashed_device = trashed()
+        .and_then(|trashed| identity_of(&fs::symlink_metadata(trashed).ok()?))
+        .map(|(device, _)| device);
+    if trashed_device.is_none() || trashed_device != device(existing) {
+        return Ok(Vec::new());
+    }
+    let mut made = Vec::new();
+    for folder in missing.into_iter().rev() {
+        match fs::create_dir(&folder) {
+            Ok(()) => match identity(&folder) {
+                Some(id) => made.push((folder, id)),
+                None => {
+                    remove_made_folders(&made);
+                    return Ok(Vec::new());
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                remove_made_folders(&made);
+                return Err(err);
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// Removes the folders `made`, deepest first, each only while it is still the folder that was
+/// made and is empty, and stops at the first that is not removed, since the ones above it hold it.
+fn remove_made_folders(made: &[(PathBuf, Identity)]) {
+    for (folder, made_identity) in made.iter().rev() {
+        if identity(folder) != Some(*made_identity) || fs::remove_dir(folder).is_err() {
+            break;
+        }
+    }
+}
+
+/// Restores `item` of the Trash `B` to `dest`, first making the folders above it that were
+/// deleted, which a failed restore removes again (see [`make_missing_folders`]).
 fn restore_replacing<B: TrashExt>(
     item: TrashItem,
     dest: &Path,
     replace: bool,
 ) -> Result<(), String> {
+    let made = make_missing_folders(|| item.trashed_path(), dest).map_err(crate::err_str)?;
+    let result = restore_over::<B>(item, dest, replace);
+    if result.is_err() {
+        remove_made_folders(&made);
+    }
+    result
+}
+
+/// Restores `item` of the Trash `B` to `dest`. With `replace`, what holds `dest` is set aside
+/// first, removed whole once the restore has succeeded, and put back if it fails, so that a failed
+/// restore never costs the user what was there.
+fn restore_over<B: TrashExt>(item: TrashItem, dest: &Path, replace: bool) -> Result<(), String> {
     if !replace {
         return B::restore_to(item, dest);
     }
@@ -598,8 +673,28 @@ fn removes_placed(placed: &BTreeSet<PathBuf>, path: &Path) -> bool {
             .is_some_and(|next| next.starts_with(path))
 }
 
+/// The path beside `original` that an item restored by Keep both goes to. The new name is made
+/// from the item's own name, not from the one the Trash stored it under, and numbered as the type
+/// of the trashed item, which is what is restored; without its trashed copy, as the type of what
+/// holds the path.
+async fn keep_both_path(
+    original: &Path,
+    trashed: Option<PathBuf>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let holder = original.to_owned();
+    let folder = original.parent().unwrap_or(Path::new(".")).to_owned();
+    let name = original.file_name().unwrap_or_default().to_owned();
+    Ok(compio::runtime::spawn_blocking(move || {
+        let is_dir = trashed.as_ref().unwrap_or(&holder).is_dir();
+        unique_path_in(&folder, &name, is_dir)
+    })
+    .await
+    .map_err(join_failure)?)
+}
+
 /// Asks what to do with `item`, whose original path is taken and whose trashed copy is at
-/// `trashed`, unless the user already chose for all.
+/// `trashed`, unless the user already chose for all or what holds the path is an item this restore
+/// put back, which the item goes beside unasked.
 async fn ask_restore_step(
     context: &RestoreContext,
     item: &TrashItem,
@@ -611,9 +706,21 @@ async fn ask_restore_step(
         dest,
         replace: true,
     };
+    // An item whose path is held by one this restore put back is restored beside it, whatever the
+    // user chose for all: replacing it would lose the first copy, and nothing needs asking.
+    let held_by_placed = context.placed.borrow().contains(&original)
+        || holder
+            .entry
+            .is_some_and(|entry| context.placed_on_disk.borrow().items.contains(&entry));
+    if held_by_placed {
+        return Ok(RestoreStep::Restore {
+            dest: keep_both_path(&original, trashed).await?,
+            replace: false,
+        });
+    }
     // Replace for all covers what held the paths before this restore, never an item that this
-    // restore put back itself, at the path, around it or inside it, which it would remove
-    // unseen: that one is asked about.
+    // restore put back itself around the path or inside it, which it would remove unseen: that
+    // one is asked about.
     let for_all = match context.apply_to_all.get() {
         Some(ApplyToAll::Replace)
             if removes_placed(&context.placed.borrow(), &original)
@@ -666,22 +773,10 @@ async fn ask_restore_step(
             }
             RestoreStep::Skip
         }
-        ReplaceResult::KeepBoth => {
-            let trashed = trashed.unwrap_or_else(|| original.clone());
-            let folder = original.parent().unwrap_or(Path::new(".")).to_owned();
-            let name = original.file_name().unwrap_or_default().to_owned();
-            // The new name is made from the item's own name, not from the one the Trash stored it
-            // under, and numbered as the type of the trashed item, which is what is restored.
-            let dest = compio::runtime::spawn_blocking(move || {
-                unique_path_in(&folder, &name, trashed.is_dir())
-            })
-            .await
-            .map_err(join_failure)?;
-            RestoreStep::Restore {
-                dest,
-                replace: false,
-            }
-        }
+        ReplaceResult::KeepBoth => RestoreStep::Restore {
+            dest: keep_both_path(&original, trashed).await?,
+            replace: false,
+        },
         ReplaceResult::Cancel => {
             return Err(Box::new(OperationError::from_state(
                 ControllerState::Cancelled,
@@ -740,7 +835,8 @@ async fn restore_one<B: TrashExt + 'static>(
 
 /// Restores each of `items` from the Trash `B`, with the handling of `perform_items`. An item
 /// whose original path is taken asks, just before its restore, whether to replace what holds the
-/// path, keep both or skip it.
+/// path, keep both or skip it; one whose path holds an item this restore put back goes beside it
+/// unasked.
 async fn restore_items<B: TrashExt + 'static>(
     items: Vec<TrashItem>,
     msg_tx: Arc<TokioMutex<Sender<Message>>>,
@@ -756,6 +852,14 @@ async fn restore_items<B: TrashExt + 'static>(
     .await
     .map_err(operation_error_from_join)?;
     compio::runtime::spawn(async move {
+        // A folder is restored before what was once inside it, and of the copies of one path the
+        // newest first, so that it keeps the name and the older ones go beside it.
+        let mut items = items;
+        items.sort_by(|a, b| {
+            a.original_path
+                .cmp(&b.original_path)
+                .then(b.time_deleted.cmp(&a.time_deleted))
+        });
         let context = Rc::new(RestoreContext {
             multiple: items.len() > 1,
             conflict_count,
@@ -1252,7 +1356,7 @@ async fn copy_or_move(
                     op.to.clone(),
                     true,
                     conflict_count,
-                    false,
+                    op.offers_keep_both(),
                 ))
             });
         }
@@ -1462,8 +1566,11 @@ pub struct OperationSelection {
     // Paths to select
     pub selected: Vec<PathBuf>,
     // Sources a move was given that it removed: renamed whole, or moved item by item and then
-    // removed. One it kept, or copied onto another device, is not here.
+    // removed. One it kept, or copied onto another device, is not here, nor one in `kept_both`.
     pub moved: Vec<PathBuf>,
+    // Items a move removed after Keep both had put them under another name, at any depth, each
+    // with that name.
+    pub kept_both: Vec<(PathBuf, PathBuf)>,
     // Paths a delete to the Trash deleted for good instead, at the user's Delete permanently.
     pub deleted: Vec<PathBuf>,
 }
@@ -1935,6 +2042,7 @@ impl Operation {
                                 ignored: sources,
                                 selected: vec![to.clone()],
                                 moved: Vec::new(),
+                                kept_both: Vec::new(),
                             };
 
                             let mut staged = crate::atomic_file::stage(&to)
@@ -2227,6 +2335,7 @@ impl Operation {
                         ignored: Vec::new(),
                         selected: vec![path],
                         moved: Vec::new(),
+                        kept_both: Vec::new(),
                     })
                 })
             }
@@ -2251,6 +2360,7 @@ impl Operation {
                         ignored: Vec::new(),
                         selected: vec![path],
                         moved: Vec::new(),
+                        kept_both: Vec::new(),
                     })
                 })
             }
@@ -2295,6 +2405,7 @@ impl Operation {
                         ignored: vec![from],
                         selected: vec![to],
                         moved: Vec::new(),
+                        kept_both: Vec::new(),
                     })
                 })
             }
@@ -2368,6 +2479,7 @@ impl Operation {
                     ignored: Vec::new(),
                     selected: vec![path],
                     moved: Vec::new(),
+                    kept_both: Vec::new(),
                 })
             }
         };
@@ -2527,6 +2639,223 @@ mod tests {
             }
         };
         future::join(run, answer).await.0
+    }
+
+    /// Performs `operation`, answering each replace prompt with `answer` and each item error with
+    /// Skip, and returns the result and whether each prompt offered Keep both.
+    async fn perform_recording_keep_both(
+        operation: Operation,
+        answer: ReplaceResult,
+    ) -> (Result<OperationSelection, OperationError>, Vec<bool>) {
+        let (tx, mut rx) = mpsc::channel(1);
+        let run = async move {
+            operation
+                .perform(&sync::Mutex::new(tx).into(), Controller::default())
+                .await
+        };
+        let answering = async move {
+            let mut offered = Vec::new();
+            while let Some(msg) = rx.next().await {
+                match msg {
+                    Message::DialogPush(DialogPage::Replace { tx, keep_both, .. }, _) => {
+                        offered.push(keep_both);
+                        tx.send(answer)
+                            .await
+                            .expect("the operation waits for the replace answer");
+                    }
+                    Message::DialogPush(DialogPage::ItemError { tx, .. }, _) => tx
+                        .send(ErrorResolution::Skip(false))
+                        .await
+                        .expect("the operation waits for the item error answer"),
+                    _ => {}
+                }
+            }
+            offered
+        };
+        future::join(run, answering).await
+    }
+
+    // A move that meets several conflicts offers Keep both for each, and the answer puts each
+    // source beside what holds its name, which stays as it was.
+    #[test(compio::test)]
+    async fn a_move_with_several_conflicts_keeps_both() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+        fs::create_dir_all(&src)?;
+        fs::create_dir(&dst)?;
+        for name in ["a.txt", "b.txt"] {
+            fs::write(src.join(name), format!("new {name}"))?;
+            fs::write(dst.join(name), format!("old {name}"))?;
+        }
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Move {
+                paths: vec![src.join("a.txt"), src.join("b.txt")],
+                to: dst.clone(),
+                cross_device_copy: false,
+            },
+            ReplaceResult::KeepBoth,
+        )
+        .await;
+
+        result.expect("the move succeeds");
+        assert_eq!(offered, [true, true]);
+        assert_eq!(fs::read_to_string(dst.join("a.txt"))?, "old a.txt");
+        assert_eq!(fs::read_to_string(dst.join("b.txt"))?, "old b.txt");
+        assert_eq!(fs::read_dir(&dst)?.count(), 4);
+        assert_eq!(fs::read_dir(&src)?.count(), 0, "a source was left behind");
+        Ok(())
+    }
+
+    // A folder whose destination name is a symlink is not offered Keep both: its contents are
+    // planned under its name, so a folder put under another name would be filled through the link.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn keep_both_is_not_offered_for_a_folder_conflict() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst, elsewhere) = (
+            root.path().join("src"),
+            root.path().join("dst"),
+            root.path().join("elsewhere"),
+        );
+        fs::create_dir_all(src.join("f"))?;
+        fs::write(src.join("f/a.txt"), "new")?;
+        fs::create_dir_all(&dst)?;
+        fs::create_dir(&elsewhere)?;
+        std::os::unix::fs::symlink(&elsewhere, dst.join("f"))?;
+
+        let (_, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![src.join("f")],
+                to: dst.clone(),
+            },
+            ReplaceResult::Skip(false),
+        )
+        .await;
+
+        assert_eq!(offered, [false]);
+        assert_eq!(
+            fs::read_dir(&elsewhere)?.count(),
+            0,
+            "written through the link"
+        );
+        Ok(())
+    }
+
+    // A move answered by Keep both selects the item it moved under its new name, and not what held
+    // the name, which it left as it was.
+    #[test(compio::test)]
+    async fn a_move_that_keeps_both_selects_only_what_it_moved() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+        fs::create_dir_all(&src)?;
+        fs::create_dir(&dst)?;
+        fs::write(src.join("a.txt"), "new")?;
+        fs::write(dst.join("a.txt"), "old")?;
+
+        let (result, _) = perform_recording_keep_both(
+            Operation::Move {
+                paths: vec![src.join("a.txt")],
+                to: dst.clone(),
+                cross_device_copy: false,
+            },
+            ReplaceResult::KeepBoth,
+        )
+        .await;
+
+        let selection = result.expect("the move succeeds");
+        assert!(
+            selection.moved.is_empty(),
+            "reported as moved to the name that held it: {:?}",
+            selection.moved
+        );
+        assert!(
+            !selection.selected.contains(&dst.join("a.txt")),
+            "what held the name is selected: {:?}",
+            selection.selected
+        );
+        assert!(
+            selection
+                .selected
+                .iter()
+                .any(|path| fs::read_to_string(path).is_ok_and(|text| text == "new")),
+            "the moved item is not selected: {:?}",
+            selection.selected
+        );
+        // The source is reported with the name Keep both gave it, which its favorite follows.
+        assert_eq!(
+            selection.kept_both,
+            [(src.join("a.txt"), selection.selected[0].clone())]
+        );
+        Ok(())
+    }
+
+    // A move that puts an item inside a moved folder under another name by Keep both reports it
+    // with that name, so that its favorite follows it and not what holds its old name, which the
+    // folder's own change would point it at.
+    #[test(compio::test)]
+    async fn a_move_reports_a_kept_both_item_in_a_folder_by_its_new_name() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+        fs::create_dir_all(src.join("d"))?;
+        fs::create_dir_all(dst.join("d"))?;
+        fs::write(src.join("d/a.txt"), "new")?;
+        fs::write(dst.join("d/a.txt"), "old")?;
+
+        let (result, _) = perform_recording_keep_both(
+            Operation::Move {
+                paths: vec![src.join("d")],
+                to: dst.clone(),
+                cross_device_copy: false,
+            },
+            ReplaceResult::KeepBoth,
+        )
+        .await;
+
+        let selection = result.expect("the move succeeds");
+        assert_eq!(selection.moved, [src.join("d")]);
+        let [(from, to)] = selection.kept_both.as_slice() else {
+            panic!("expected the item reported with its new name, got {selection:?}");
+        };
+        assert_eq!(*from, src.join("d/a.txt"));
+        assert_eq!(fs::read_to_string(to)?, "new");
+        assert_eq!(fs::read_to_string(dst.join("d/a.txt"))?, "old");
+        Ok(())
+    }
+
+    // A copy offers Keep both for a file and for a link that meet a taken name, and puts each
+    // beside what holds the name, which stays as it was.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_copy_keeps_both_for_a_file_and_a_link() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+        fs::create_dir_all(&src)?;
+        fs::create_dir(&dst)?;
+        fs::write(src.join("a.txt"), "new")?;
+        std::os::unix::fs::symlink("a.txt", src.join("link"))?;
+        fs::write(dst.join("a.txt"), "old")?;
+        fs::write(dst.join("link"), "old link")?;
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![src.join("a.txt"), src.join("link")],
+                to: dst.clone(),
+            },
+            ReplaceResult::KeepBoth,
+        )
+        .await;
+
+        result.expect("the copy succeeds");
+        assert_eq!(offered, [true, true]);
+        assert_eq!(fs::read_to_string(dst.join("a.txt"))?, "old");
+        assert_eq!(fs::read_to_string(dst.join("link"))?, "old link");
+        let links = fs::read_dir(&dst)?
+            .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path().is_symlink()))
+            .count();
+        assert_eq!(links, 1, "the link was not put beside what held its name");
+        assert_eq!(fs::read_dir(&dst)?.count(), 4);
+        Ok(())
     }
 
     /// Performs `operation` under `controller`, answering each item error with what `answer`
@@ -4587,6 +4916,277 @@ mod tests {
         Ok(())
     }
 
+    /// An item that `MovingTrash` restores, deleted at second `deleted` of the epoch.
+    #[cfg(feature = "gvfs")]
+    fn stored_item_at(
+        root: &Path,
+        name: &str,
+        original: &Path,
+        content: &str,
+        deleted: u64,
+    ) -> io::Result<TrashItem> {
+        let mut item = stored_item(root, name, original, content)?;
+        item.time_deleted =
+            Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(deleted));
+        Ok(item)
+    }
+
+    // Items that share an original path are all restored: the newest keeps the path, whatever the
+    // order they came in, and the older ones go beside it without a question.
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn items_sharing_an_original_path_are_all_restored() -> io::Result<()> {
+        let root = empty_fs()?;
+        let home = root.path().join("home");
+        fs::create_dir_all(&home)?;
+        let original = home.join("a.txt");
+        let oldest = stored_item_at(root.path(), "a1.txt", &original, "oldest", 1)?;
+        let newest = stored_item_at(root.path(), "a3.txt", &original, "newest", 3)?;
+        let middle = stored_item_at(root.path(), "a2.txt", &original, "middle", 2)?;
+
+        let (result, questions) = restore_answering(
+            vec![oldest, newest, middle],
+            Controller::default(),
+            Vec::new(),
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let selection = result.expect("every copy is restored");
+        assert_eq!(questions.asked, 0);
+        assert_eq!(fs::read_to_string(&original)?, "newest");
+        let mut beside: Vec<String> = fs::read_dir(&home)?
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        beside.sort();
+        assert_eq!(beside, ["middle", "newest", "oldest"]);
+        assert_eq!(selection.selected.len(), 3);
+        Ok(())
+    }
+
+    // Skip for all covers what held the paths before the restore: a later copy of a path that the
+    // restore put back goes beside it all the same.
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn skip_for_all_still_puts_a_later_copy_of_a_path_beside_the_first() -> io::Result<()> {
+        let root = empty_fs()?;
+        let home = root.path().join("home");
+        fs::create_dir_all(&home)?;
+        // Its path sorts first, so Skip for all is chosen before the copies are restored.
+        fs::write(home.join("0.txt"), "holder")?;
+        let skipped = stored_item(root.path(), "0.txt", &home.join("0.txt"), "skipped")?;
+        let original = home.join("a.txt");
+        let newer = stored_item_at(root.path(), "a2.txt", &original, "newer", 2)?;
+        let older = stored_item_at(root.path(), "a1.txt", &original, "older", 1)?;
+
+        let (result, questions) = restore_answering(
+            vec![older, newer, skipped],
+            Controller::default(),
+            vec![ReplaceResult::Skip(true)],
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let selection = result.expect("the restore succeeds");
+        assert_eq!(questions.asked, 1);
+        assert_eq!(fs::read_to_string(home.join("0.txt"))?, "holder");
+        assert_eq!(fs::read_to_string(&original)?, "newer");
+        let [_, beside] = selection.selected.as_slice() else {
+            panic!("expected both copies restored, got {selection:?}");
+        };
+        assert_eq!(fs::read_to_string(beside)?, "older");
+        Ok(())
+    }
+
+    // A folder is restored before what was once inside it, whatever order they came in, so that a
+    // folder that was deleted is not made by its contents and then found taken.
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn a_folder_is_restored_before_what_was_inside_it() -> io::Result<()> {
+        let root = empty_fs()?;
+        let folder = root.path().join("home/folder");
+        let child = stored_item(root.path(), "child.txt", &folder.join("child.txt"), "child")?;
+        let trashed_folder = root.path().join("trash/folder");
+        fs::create_dir_all(&trashed_folder)?;
+        let folder_item =
+            TrashItem::for_test(trashed_folder, folder.clone(), TrashItemSize::Entries(0));
+        fs::create_dir_all(folder.parent().unwrap())?;
+
+        let (result, questions) = restore_answering(
+            vec![child, folder_item],
+            Controller::default(),
+            Vec::new(),
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        result.expect("both are restored");
+        assert_eq!(questions.asked, 0);
+        assert_eq!(fs::read_to_string(folder.join("child.txt"))?, "child");
+        Ok(())
+    }
+
+    // The folders above an item's original path that were deleted are made, and the item goes
+    // back to its path.
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn a_restore_makes_the_missing_folders() -> io::Result<()> {
+        let root = empty_fs()?;
+        let original = root.path().join("home/x/y/a.txt");
+        let item = stored_item(root.path(), "a.txt", &original, "trashed")?;
+
+        let (result, questions) = restore_answering(
+            vec![item],
+            Controller::default(),
+            Vec::new(),
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        result.expect("the restore succeeds");
+        assert_eq!(questions.asked, 0);
+        assert_eq!(fs::read_to_string(&original)?, "trashed");
+        Ok(())
+    }
+
+    // A restore that fails removes the folders it made, and only those.
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn a_failed_restore_removes_the_folders_it_made() -> io::Result<()> {
+        let root = empty_fs()?;
+        let home = root.path().join("home");
+        fs::create_dir_all(&home)?;
+        let original = home.join("x/y/broken-a.txt");
+        let item = stored_item(root.path(), "broken-a.txt", &original, "trashed")?;
+
+        let (result, _) = restore_answering(
+            vec![item],
+            Controller::default(),
+            Vec::new(),
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        assert!(result.is_err(), "the failed item is listed");
+        assert!(
+            !home.join("x").exists(),
+            "a folder this restore made was left"
+        );
+        assert!(home.exists(), "a folder that was there was removed");
+        Ok(())
+    }
+
+    // A made folder that another program put something in meanwhile is kept, with the folders
+    // above it, since a folder is removed only while it is empty.
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn a_failed_restore_keeps_a_made_folder_that_another_program_filled() -> io::Result<()> {
+        let root = empty_fs()?;
+        let original = root.path().join("home/x/y/raced-a.txt");
+        let item = stored_item(root.path(), "raced-a.txt", &original, "trashed")?;
+
+        let (result, _) = restore_answering(
+            vec![item],
+            Controller::default(),
+            Vec::new(),
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        assert!(result.is_err(), "the failed item is listed");
+        assert_eq!(fs::read_to_string(&original)?, "taken meanwhile");
+        Ok(())
+    }
+
+    // Folders are made only where the nearest existing folder is on the trashed copy's device: on
+    // another device the original filesystem is not mounted there, and making them would fill the
+    // folder under its mount point.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folders_are_made_only_on_the_trashed_copys_device() -> io::Result<()> {
+        let root = empty_fs()?;
+        let trashed = root.path().join("trashed.txt");
+        fs::write(&trashed, "x")?;
+        let dest = root.path().join("gone/a.txt");
+
+        let made = super::make_missing_folders(|| Some(trashed.clone()), &dest)?;
+        assert_eq!(made.len(), 1);
+        assert!(root.path().join("gone").is_dir());
+        fs::remove_dir(root.path().join("gone"))?;
+
+        // The trashed copy of another device (the process table) or none found: nothing is made.
+        for other in [Some(PathBuf::from("/proc/self")), None] {
+            let made = super::make_missing_folders(move || other, &dest)?;
+            assert!(made.is_empty());
+            assert!(!root.path().join("gone").exists());
+        }
+        Ok(())
+    }
+
+    // Where no folder is missing, the trashed copy, which can mean asking gvfs, is not looked up.
+    #[test]
+    fn the_trashed_copy_is_looked_up_only_when_a_folder_is_missing() -> io::Result<()> {
+        let root = empty_fs()?;
+
+        let made = super::make_missing_folders(
+            || panic!("the trashed copy was looked up"),
+            &root.path().join("a.txt"),
+        )?;
+
+        assert!(made.is_empty());
+        Ok(())
+    }
+
+    // A made folder that another program replaced meanwhile with an empty one of the same name is
+    // kept: it is not the folder the restore made.
+    #[cfg(unix)]
+    #[test]
+    fn a_made_folder_replaced_meanwhile_is_kept() -> io::Result<()> {
+        let root = empty_fs()?;
+        let made = root.path().join("made");
+        fs::create_dir(&made)?;
+        let made_identity = super::identity(&made).expect("a made folder has an identity");
+        // The first folder is kept aside while the second is made, so that the two never share an
+        // inode number.
+        fs::rename(&made, root.path().join("aside"))?;
+        fs::create_dir(&made)?;
+
+        super::remove_made_folders(&[(made.clone(), made_identity)]);
+
+        assert!(
+            made.is_dir(),
+            "a folder this restore did not make was removed"
+        );
+        Ok(())
+    }
+
+    // Folders made before one that cannot be made are removed again, and the restore reports why.
+    #[cfg(feature = "gvfs")]
+    #[test(compio::test)]
+    async fn folders_made_before_one_that_cannot_be_made_are_removed() -> io::Result<()> {
+        let root = empty_fs()?;
+        let home = root.path().join("home");
+        fs::create_dir_all(&home)?;
+        // A name longer than a folder allows cannot be made.
+        let original = home.join("x").join("n".repeat(300)).join("a.txt");
+        let item = stored_item(root.path(), "a.txt", &original, "trashed")?;
+
+        let (result, _) = restore_answering(
+            vec![item],
+            Controller::default(),
+            Vec::new(),
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        assert!(result.is_err(), "the failed item is listed");
+        assert!(
+            !home.join("x").exists(),
+            "a folder this restore made was left"
+        );
+        Ok(())
+    }
+
     // Keep both restores the item under a new name beside what holds the path, which stays as it
     // was; the name follows the type of the trashed item.
     #[cfg(feature = "gvfs")]
@@ -4742,8 +5342,8 @@ mod tests {
     }
 
     // Replace for all covers what held the paths before the restore, never an item that the
-    // restore put back itself: a second item with the same original path asks again, so the
-    // first one is not removed unseen.
+    // restore put back itself: a second item with the same original path is put beside the first,
+    // so the first one is not removed unseen, and nothing is asked for it.
     #[cfg(feature = "gvfs")]
     #[test(compio::test)]
     async fn replace_for_all_never_removes_an_item_the_restore_put_back() -> io::Result<()> {
@@ -4752,9 +5352,8 @@ mod tests {
         fs::create_dir_all(&home)?;
         let original = home.join("a.txt");
         fs::write(&original, "holder")?;
-        let first = stored_item(root.path(), "a.txt", &original, "first")?;
-        let second = stored_item(root.path(), "a.2.txt", &original, "second")?;
-        let second_copy = second.trashed_path().unwrap();
+        let first = stored_item_at(root.path(), "a.txt", &original, "first", 2)?;
+        let second = stored_item_at(root.path(), "a.2.txt", &original, "second", 1)?;
 
         let (result, questions) = restore_answering(
             vec![first, second],
@@ -4764,10 +5363,16 @@ mod tests {
         )
         .await;
 
-        result.expect("the restore succeeds");
-        assert_eq!(questions.asked, 2);
+        let selection = result.expect("the restore succeeds");
+        assert_eq!(
+            questions.asked, 1,
+            "only the holder that was there before is asked"
+        );
         assert_eq!(fs::read_to_string(&original)?, "first");
-        assert_eq!(fs::read_to_string(second_copy)?, "second");
+        let [_, beside] = selection.selected.as_slice() else {
+            panic!("expected both items restored, got {selection:?}");
+        };
+        assert_eq!(fs::read_to_string(beside)?, "second");
         Ok(())
     }
 
@@ -4913,13 +5518,13 @@ mod tests {
     }
 
     // Replace for all never removes an item that the restore put back, also when that item lies
-    // inside what holds a later item's path, or holds a later item's path inside it: each order
-    // of a folder and a file once inside it asks about the second one.
+    // inside what holds a later item's path: a folder is restored before a file once inside it,
+    // and the file asks, so that what the folder put back is not removed unseen.
     #[cfg(feature = "gvfs")]
     #[test(compio::test)]
     async fn replace_for_all_never_removes_an_item_the_restore_put_inside_or_around()
     -> io::Result<()> {
-        for file_first in [true, false] {
+        {
             let root = empty_fs()?;
             let home = root.path().join("home");
             let folder = home.join("folder");
@@ -4932,11 +5537,7 @@ mod tests {
             fs::write(trashed_folder.join("file.txt"), "inside")?;
             let folder_item =
                 TrashItem::for_test(trashed_folder, folder.clone(), TrashItemSize::Entries(1));
-            let (items, kept) = if file_first {
-                (vec![other, file, folder_item], "file")
-            } else {
-                (vec![other, folder_item, file], "inside")
-            };
+            let (items, kept) = (vec![other, file, folder_item], "inside");
 
             let (result, questions) = restore_answering(
                 items,
@@ -4947,12 +5548,8 @@ mod tests {
             .await;
 
             result.expect("the restore succeeds");
-            assert_eq!(questions.asked, 2, "file first: {file_first}");
-            assert_eq!(
-                fs::read_to_string(folder.join("file.txt"))?,
-                kept,
-                "file first: {file_first}"
-            );
+            assert_eq!(questions.asked, 2);
+            assert_eq!(fs::read_to_string(folder.join("file.txt"))?, kept);
         }
         Ok(())
     }
@@ -5064,9 +5661,9 @@ mod tests {
         Ok(())
     }
 
-    // Replace for all asks about an item the restore put back however its path is spelled: the
-    // holder is that item reached through a symlinked folder, or lies inside a restored folder
-    // reached that way.
+    // Replace for all never removes an item the restore put back however its path is spelled: the
+    // holder is that item reached through a symlinked folder, which puts the later item beside it
+    // without a question, or lies inside a restored folder reached that way, which asks.
     #[cfg(all(feature = "gvfs", unix))]
     #[test(compio::test)]
     async fn replace_for_all_asks_about_a_restored_item_spelled_through_a_symlinked_folder()
@@ -5104,7 +5701,11 @@ mod tests {
             .await;
 
             result.expect("the restore succeeds");
-            assert_eq!(questions.asked, 2, "inside: {inside}");
+            assert_eq!(
+                questions.asked,
+                if inside { 2 } else { 1 },
+                "inside: {inside}"
+            );
             assert_eq!(fs::read_to_string(&holder)?, "restored", "inside: {inside}");
         }
         Ok(())
