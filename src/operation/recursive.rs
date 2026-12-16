@@ -3,7 +3,9 @@
 
 use super::item_error::{self, Answer, ErrorPolicy, ErrorResolution, ItemFailure, OnError};
 use super::walk::{Entry, EntryKind, SourceWalk};
-use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
+use super::{
+    Controller, OperationSelection, ReplaceResult, copy_unique_path_avoiding, planned_key,
+};
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
 use anyhow::Context as AnyhowContext;
 use compio::BufResult;
@@ -125,6 +127,9 @@ pub struct Context {
     replace_result_opt: Option<ReplaceResult>,
     /// The name that Keep both gave each source it put under another name.
     kept_both: HashMap<PathBuf, PathBuf>,
+    /// The destination of every item of the operation, by its `planned_key`, which a Keep both
+    /// name avoids so that no item finds its name taken by an item placed for another.
+    planned: HashSet<String>,
     remaining_conflicts: usize,
     policy: ErrorPolicy,
     progress_interval: Duration,
@@ -154,6 +159,7 @@ impl Context {
             op_sel: OperationSelection::default(),
             replace_result_opt: None,
             kept_both: HashMap::new(),
+            planned: HashSet::new(),
             remaining_conflicts: 0,
             policy: ErrorPolicy::default(),
             progress_interval: PROGRESS_INTERVAL,
@@ -245,6 +251,11 @@ impl Context {
         ops.append(&mut cleanup_ops);
 
         self.remaining_conflicts = count_conflicts(&ops);
+        self.planned = ops
+            .iter()
+            .filter(|op| !op.is_cleanup)
+            .map(|op| planned_key(&op.to))
+            .collect();
 
         let total_ops = ops.len();
         'ops: for (current_ops, mut op) in ops.into_iter().enumerate() {
@@ -430,7 +441,7 @@ impl Context {
             }
             ReplaceResult::KeepBoth => match op.to.parent() {
                 Some(to_parent) => {
-                    let to = copy_unique_path(&op.from, to_parent);
+                    let to = copy_unique_path_avoiding(&op.from, to_parent, &self.planned);
                     self.kept_both.insert(op.from.clone(), to.clone());
                     Ok(ControlFlow::Continue(to))
                 }

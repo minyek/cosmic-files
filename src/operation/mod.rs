@@ -1,6 +1,10 @@
 use compio::runtime::JoinError;
 use cosmic::iced::futures::channel::mpsc::Sender;
 use cosmic::iced::futures::{self, SinkExt, StreamExt, stream};
+use icu::casemap::CaseMapper;
+use icu::normalizer::DecomposingNormalizer;
+use icu::properties::CodePointSetData;
+use icu::properties::props::DefaultIgnorableCodePoint;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1588,16 +1592,54 @@ fn name_is_taken(path: &Path) -> bool {
 }
 
 pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
+    copy_unique_path_avoiding(from, to, &HashSet::new())
+}
+
+/// Like `copy_unique_path`, and also never a path whose `planned_key` is in `planned`: the
+/// destinations of the items of the same operation.
+fn copy_unique_path_avoiding(from: &Path, to: &Path, planned: &HashSet<String>) -> PathBuf {
     match from.file_name() {
-        Some(name) => unique_path_in(to, name, from.is_dir()),
+        Some(name) => unique_path_in_avoiding(to, name, from.is_dir(), planned),
         None => to.to_owned(),
     }
+}
+
+/// The key under which an operation plans a destination: its path without the code points that
+/// Unicode marks as default ignorable, upper-cased, then decomposed and case-folded, so that names
+/// which a drive that ignores letter case holds as one item share a key. FAT and exFAT drives
+/// compare names upper-cased; a case-folding ext4 or f2fs folder compares them decomposed and
+/// case-folded and skips default ignorable code points, so that ß and SS are one name there, and
+/// so are an é written as one code point and one written as two, and a name with a zero-width
+/// space and one without. On a drive that tells such names apart, avoiding one only skips a free
+/// number.
+fn planned_key(path: &Path) -> String {
+    let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+    let visible: String = path
+        .to_string_lossy()
+        .chars()
+        .filter(|&c| !ignorable.contains(c))
+        .collect();
+    let nfd = DecomposingNormalizer::new_nfd();
+    let upper = visible.to_uppercase();
+    let folded = CaseMapper::new()
+        .fold_string(&nfd.normalize(&upper))
+        .into_owned();
+    nfd.normalize(&folded).into_owned()
 }
 
 /// A path in `folder` for an item called `name` that nothing holds: the name itself while it is
 /// free, else the name numbered as a copy, a folder's after the whole name and a file's before
 /// its extension.
 fn unique_path_in(folder: &Path, name: &OsStr, is_dir: bool) -> PathBuf {
+    unique_path_in_avoiding(folder, name, is_dir, &HashSet::new())
+}
+
+fn unique_path_in_avoiding(
+    folder: &Path,
+    name: &OsStr,
+    is_dir: bool,
+    planned: &HashSet<String>,
+) -> PathBuf {
     // List of compound extensions to check
     const COMPOUND_EXTENSIONS: &[&str] = &[
         ".tar.gz",
@@ -1656,7 +1698,7 @@ fn unique_path_in(folder: &Path, name: &OsStr, is_dir: bool) -> PathBuf {
 
             to.push(&new_name);
 
-            if !name_is_taken(&to) {
+            if !name_is_taken(&to) && !planned.contains(&planned_key(&to)) {
                 break;
             }
             // Continue if a copy with index exists
@@ -2967,6 +3009,181 @@ mod tests {
             selection.kept_both,
             [(src.join("a.txt"), selection.selected[0].clone())]
         );
+        Ok(())
+    }
+
+    // Inside a folder that a move merges into one already there, item by item, the name that
+    // Keep both gives an item is never one that an item of a later source is moved in under.
+    #[test(compio::test)]
+    async fn keep_both_in_a_merged_folder_avoids_a_later_item_name() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("dst"),
+        );
+        for dir in [&one, &two, &dst] {
+            fs::create_dir_all(dir.join("sub"))?;
+        }
+        let later = format!("a ({} 1).txt", fl!("copy_noun"));
+        fs::write(one.join("sub/a.txt"), "first")?;
+        fs::write(two.join("sub").join(&later), "second")?;
+        fs::write(dst.join("sub/a.txt"), "old")?;
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Move {
+                paths: vec![one.join("sub"), two.join("sub")],
+                to: dst.clone(),
+                cross_device_copy: false,
+            },
+            ReplaceResult::KeepBoth,
+        )
+        .await;
+
+        result.expect("the move succeeds");
+        assert_eq!(offered.len(), 1, "the later item was asked about");
+        let merged = dst.join("sub");
+        assert_eq!(fs::read_to_string(merged.join("a.txt"))?, "old");
+        assert_eq!(fs::read_to_string(merged.join(&later))?, "second");
+        let mut contents: Vec<String> = fs::read_dir(&merged)?
+            .map(|entry| fs::read_to_string(entry?.path()))
+            .collect::<io::Result<_>>()?;
+        contents.sort();
+        assert_eq!(contents, ["first", "old", "second"]);
+        Ok(())
+    }
+
+    // A name that Keep both gives an item is never one that a later source of the same operation
+    // is to be written under: that source finds the name free, is not asked about, and no answer
+    // for the first item can remove it.
+    #[test(compio::test)]
+    async fn keep_both_never_takes_the_name_of_a_later_source() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("dst"),
+        );
+        for dir in [&one, &two, &dst] {
+            fs::create_dir(dir)?;
+        }
+        let later = format!("a ({} 1).txt", fl!("copy_noun"));
+        fs::write(one.join("a.txt"), "first")?;
+        fs::write(two.join(&later), "second")?;
+        fs::write(dst.join("a.txt"), "old")?;
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![one.join("a.txt"), two.join(&later)],
+                to: dst.clone(),
+            },
+            ReplaceResult::KeepBoth,
+        )
+        .await;
+
+        result.expect("the copy succeeds");
+        assert_eq!(offered.len(), 1, "the later source was asked about");
+        assert_eq!(fs::read_to_string(dst.join("a.txt"))?, "old");
+        assert_eq!(fs::read_to_string(dst.join(&later))?, "second");
+        let mut contents: Vec<String> = fs::read_dir(&dst)?
+            .map(|entry| fs::read_to_string(entry?.path()))
+            .collect::<io::Result<_>>()?;
+        contents.sort();
+        assert_eq!(contents, ["first", "old", "second"]);
+        Ok(())
+    }
+
+    // On a drive that ignores letter case, a name that differs from a later source's only in case
+    // is that source's name, so Keep both avoids it too: no two items end up with names that
+    // differ only in case.
+    #[test(compio::test)]
+    async fn keep_both_never_takes_a_later_source_name_in_another_case() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("dst"),
+        );
+        for dir in [&one, &two, &dst] {
+            fs::create_dir(dir)?;
+        }
+        let later = format!("A ({} 1).TXT", fl!("copy_noun").to_uppercase());
+        fs::write(one.join("a.txt"), "first")?;
+        fs::write(two.join(&later), "second")?;
+        fs::write(dst.join("a.txt"), "old")?;
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![one.join("a.txt"), two.join(&later)],
+                to: dst.clone(),
+            },
+            ReplaceResult::KeepBoth,
+        )
+        .await;
+
+        result.expect("the copy succeeds");
+        assert_eq!(offered.len(), 1);
+        let mut names: Vec<String> = fs::read_dir(&dst)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().to_lowercase()))
+            .collect::<io::Result<_>>()?;
+        names.sort();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            3,
+            "two items have names that differ only in case"
+        );
+        Ok(())
+    }
+
+    // A drive that ignores letter case can hold as one item names that differ in more than ASCII
+    // case: ß, ẞ and SS, a dotless ı and I, an é written as one code point or as two, or a
+    // zero-width space. Keep both avoids a later source's name in each of these forms.
+    #[test(compio::test)]
+    async fn keep_both_never_takes_a_later_source_name_in_another_form() -> io::Result<()> {
+        let copy = fl!("copy_noun");
+        let upper = copy.to_uppercase();
+        let cases = [
+            ("stra\u{df}e", format!("STRASSE ({upper} 1).TXT")),
+            ("stra\u{df}e", format!("STRA\u{1e9e}E ({upper} 1).TXT")),
+            ("kay\u{131}t", format!("KAYIT ({upper} 1).TXT")),
+            ("caf\u{e9}", format!("cafe\u{301} ({copy} 1).txt")),
+            ("note", format!("note\u{200b} ({copy} 1).txt")),
+        ];
+        for (stem, later) in cases {
+            let root = empty_fs()?;
+            let (one, two, dst) = (
+                root.path().join("one"),
+                root.path().join("two"),
+                root.path().join("dst"),
+            );
+            for dir in [&one, &two, &dst] {
+                fs::create_dir(dir)?;
+            }
+            let first = format!("{stem}.txt");
+            fs::write(one.join(&first), "first")?;
+            fs::write(two.join(&later), "second")?;
+            fs::write(dst.join(&first), "old")?;
+
+            let (result, _) = perform_recording_keep_both(
+                Operation::Copy {
+                    paths: vec![one.join(&first), two.join(&later)],
+                    to: dst.clone(),
+                },
+                ReplaceResult::KeepBoth,
+            )
+            .await;
+
+            result.expect("the copy succeeds");
+            let names: Vec<std::ffi::OsString> = fs::read_dir(&dst)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<io::Result<_>>()?;
+            let later_name = std::ffi::OsString::from(format!("{stem} ({copy} 1).txt"));
+            assert!(
+                !names.contains(&later_name),
+                "Keep both gave {first:?} the name of {later:?}"
+            );
+        }
         Ok(())
     }
 
