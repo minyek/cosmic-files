@@ -77,7 +77,8 @@ use crate::mounter::{
 };
 use crate::operation::item_error::{self, ErrorResolution, ItemAction, ItemFailure};
 use crate::operation::{
-    Controller, Operation, OperationError, OperationErrorType, OperationSelection, ReplaceResult,
+    Controller, Identity, Operation, OperationError, OperationErrorType, OperationSelection,
+    ReplaceResult, identity,
 };
 use crate::spawn_detached::spawn_detached;
 use crate::tab::{self, HOVER_DURATION, HeadingOptions, SORT_OPTION_FALLBACK, Tab};
@@ -285,8 +286,8 @@ pub(crate) fn retry_failed<C>(
         .collect()
 }
 
-/// A delete to the Trash as it finished: only what went to the Trash, which the toast counts and
-/// Undo restores, or a permanent delete when the user deleted every item for good instead.
+/// A delete to the Trash as its history entry keeps it: only what went to the Trash, or a
+/// permanent delete when the user deleted every item for good instead.
 fn without_permanent_deletes(operation: Operation, deleted: &[PathBuf]) -> Operation {
     match operation {
         Operation::Delete { paths } if !deleted.is_empty() => {
@@ -307,42 +308,63 @@ fn without_permanent_deletes(operation: Operation, deleted: &[PathBuf]) -> Opera
     }
 }
 
-/// A delete that ended with skipped items, as the part of it that went to the Trash: what Undo
-/// restores and the toast counts. None when nothing went there.
-fn trashed_by_skipped_delete(
-    operation: &Operation,
-    failures: &[ItemFailure],
-    deleted: &[PathBuf],
-) -> Option<Operation> {
-    let Operation::Delete { paths } = operation else {
-        return None;
-    };
-    let trashed: Vec<PathBuf> = paths
+/// The trash items that a delete trashed, from the candidates the Trash holds, each with the
+/// identity of its stored copy: for a path reported with an identity, only the item of that path
+/// whose copy has it, none when the item has left the Trash; for a path with no identity, the
+/// newest item of the path, not an older one from the same place.
+fn trash_items_of_delete(
+    candidates: &[(TrashItem, Option<Identity>)],
+    trashed: &[(PathBuf, Option<Identity>)],
+) -> Vec<TrashItem> {
+    trashed
         .iter()
-        .filter(|path| {
-            !deleted.contains(path) && !failures.iter().any(|failure| &failure.path == *path)
+        .filter_map(|(path, identity)| {
+            let of_path = candidates
+                .iter()
+                .filter(|(item, _)| &item.original_path == path);
+            match identity {
+                Some(identity) => {
+                    let found = of_path
+                        .filter(|(_, stored)| stored.as_ref() == Some(identity))
+                        .map(|(item, _)| item)
+                        .next();
+                    if found.is_none() {
+                        log::warn!(
+                            "the item trashed from {} is no longer in the Trash",
+                            path.display()
+                        );
+                    }
+                    found
+                }
+                None => of_path.fold(None::<&TrashItem>, |newest, (item, _)| match newest {
+                    Some(kept) if item.time_deleted < kept.time_deleted => Some(kept),
+                    _ => Some(item),
+                }),
+            }
+            .cloned()
         })
-        .cloned()
-        .collect();
-    (!trashed.is_empty()).then_some(Operation::Delete { paths: trashed })
+        .collect()
 }
 
-/// The newest trashed item of each path: the one a delete of that path has just trashed, not an
-/// older one from the same place.
-fn newest_trashed<'a>(
-    items: impl IntoIterator<Item = &'a TrashItem>,
-    paths: &[PathBuf],
-) -> Vec<TrashItem> {
-    let mut newest: HashMap<&Path, &TrashItem> = HashMap::new();
-    for item in items {
-        let kept = newest.entry(item.original_path.as_path()).or_insert(item);
-        if item.time_deleted >= kept.time_deleted {
-            *kept = item;
-        }
-    }
-    paths
+/// The trash items of the paths a delete reported, each with the identity of its stored copy,
+/// which the delete's rename kept.
+fn trash_candidates(
+    items: &[Item],
+    trashed: &[(PathBuf, Option<Identity>)],
+) -> Vec<(TrashItem, Option<Identity>)> {
+    items
         .iter()
-        .filter_map(|path| newest.remove(path.as_path()).cloned())
+        .filter_map(|item| match &item.metadata {
+            ItemMetadata::Trash { entry, .. }
+                if trashed.iter().any(|(path, _)| path == &entry.original_path) =>
+            {
+                Some((
+                    entry.clone(),
+                    item.path_opt().and_then(|stored| identity(stored)),
+                ))
+            }
+            _ => None,
+        })
         .collect()
 }
 
@@ -888,7 +910,7 @@ pub enum Message {
     ToggleShowHidden,
     TrashStateRefreshed(widget::Id, bool),
     Undo(usize),
-    UndoTrash(widget::ToastId, Arc<[PathBuf]>),
+    UndoTrash(widget::ToastId, Arc<[(PathBuf, Option<Identity>)]>),
     UndoTrashStart(Vec<TrashItem>),
     WatcherUpdated(WatcherWrapper, FxHashSet<PathBuf>, FxHashSet<PathBuf>),
     WindowClose,
@@ -1230,8 +1252,9 @@ pub struct App {
     progress_operations: BTreeSet<u64>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, Controller, OperationError)>,
-    /// What skipped deletes trashed, offered for Undo once no dialog is left to hide its toast.
-    undo_after_dialogs: Vec<Operation>,
+    /// What deletes that were cancelled or skipped items trashed, offered for Undo once no dialog is
+    /// left to hide its toast.
+    undo_after_dialogs: Vec<Vec<(PathBuf, Option<Identity>)>>,
     scrollable_id: widget::Id,
     search_id: widget::Id,
     size: Option<Size>,
@@ -1960,38 +1983,20 @@ impl App {
 
     /// The toast for a finished operation, with an Undo for a delete to the Trash.
     fn operation_toast(&mut self, op: &Operation) -> Option<Task<Message>> {
-        let description = op.toast()?;
-        let toast = widget::toaster::Toast::new(description);
-        let toast = if let Operation::Delete { paths } = op {
-            let paths: Arc<[PathBuf]> = Arc::from(paths.as_slice());
-            toast.action(fl!("undo"), move |tid| {
-                Message::UndoTrash(tid, paths.clone())
-            })
-        } else {
-            toast
-        };
+        let toast = widget::toaster::Toast::new(op.toast()?);
         Some(self.toasts.push(toast).map(cosmic::Action::App))
     }
 
-    /// The Undo toasts for what the skipped deletes that a closed failed-operations dialog listed
-    /// did trash, held until no dialog is left: a toast pushed while a dialog is open is hidden
-    /// under it and expires there.
-    fn skipped_delete_toasts(&mut self, page: &DialogPage) -> Vec<Task<Message>> {
-        if let DialogPage::FailedOperations(ids) = page {
-            for id in ids {
-                if let Some((op, _, err)) = self.failed_operations.get(id)
-                    && let OperationErrorType::Skipped {
-                        failures,
-                        selection,
-                    } = &err.kind
-                    && let Some(trashed) =
-                        trashed_by_skipped_delete(op, failures, &selection.deleted)
-                {
-                    self.undo_after_dialogs.push(trashed);
-                }
-            }
-        }
-        self.held_undo_toasts()
+    /// The toast for a delete that moved `trashed` to the Trash, with an Undo for exactly those
+    /// items. It counts what it is given, so a caller passes only a list that is not empty.
+    fn undo_toast(&mut self, trashed: Vec<(PathBuf, Option<Identity>)>) -> Option<Task<Message>> {
+        let paths = trashed.iter().map(|(path, _)| path.clone()).collect();
+        let description = Operation::Delete { paths }.toast()?;
+        let trashed: Arc<[(PathBuf, Option<Identity>)]> = Arc::from(trashed);
+        let toast = widget::toaster::Toast::new(description).action(fl!("undo"), move |tid| {
+            Message::UndoTrash(tid, trashed.clone())
+        });
+        Some(self.toasts.push(toast).map(cosmic::Action::App))
     }
 
     /// The held Undo toasts, once no dialog is left to hide them. Every place that closes the front
@@ -2001,8 +2006,8 @@ impl App {
             return Vec::new();
         }
         std::mem::take(&mut self.undo_after_dialogs)
-            .iter()
-            .filter_map(|op| self.operation_toast(op))
+            .into_iter()
+            .filter_map(|trashed| self.undo_toast(trashed))
             .collect()
     }
 
@@ -2018,7 +2023,11 @@ impl App {
             if let Some((op, _)) = self.pending_operations.remove(&id) {
                 let op = without_permanent_deletes(op, &op_sel_pending.deleted);
                 // Show toast for some operations
-                commands.extend(self.operation_toast(&op));
+                if matches!(op, Operation::Delete { .. }) {
+                    commands.extend(self.undo_toast(op_sel_pending.trashed.clone()));
+                } else {
+                    commands.extend(self.operation_toast(&op));
+                }
 
                 // If a favorite for a path has been renamed or moved, update it.
                 if let Operation::Rename { ref from, ref to } = op {
@@ -2076,6 +2085,17 @@ impl App {
                         to,
                     ));
                 }
+                // What a delete trashed before it was cancelled or skipped items is offered for Undo
+                // once no dialog is left, also when the dialog is not shown.
+                if let (
+                    OperationErrorType::Cancelled { selection }
+                    | OperationErrorType::Skipped { selection, .. },
+                    Operation::Delete { .. },
+                ) = (&err.kind, &op)
+                    && !selection.trashed.is_empty()
+                {
+                    self.undo_after_dialogs.push(selection.trashed.clone());
+                }
                 // Only show dialog if not cancelled
                 if !controller.is_cancelled() {
                     match &err.kind {
@@ -2116,6 +2136,7 @@ impl App {
             );
             tasks.push(widget::text_input::focus(self.dialog_text_input.clone()));
         }
+        tasks.extend(self.held_undo_toasts());
 
         // Close progress notification if all relevant operations are finished
         if !self
@@ -3685,8 +3706,8 @@ impl Application for App {
         let entity = self.tab_model.active();
 
         // Close dialog if open
-        if let Some((page, task)) = self.dialog_pages.pop_front() {
-            let toasts = self.skipped_delete_toasts(&page);
+        if let Some((_, task)) = self.dialog_pages.pop_front() {
+            let toasts = self.held_undo_toasts();
             return Task::batch(std::iter::once(task).chain(toasts));
         }
 
@@ -4048,15 +4069,15 @@ impl Application for App {
                 }
             }
             Message::DialogCancel => {
-                if let Some((page, task)) = self.dialog_pages.pop_front() {
-                    let toasts = self.skipped_delete_toasts(&page);
+                if let Some((_, task)) = self.dialog_pages.pop_front() {
+                    let toasts = self.held_undo_toasts();
                     return Task::batch(std::iter::once(task).chain(toasts));
                 }
             }
             Message::DialogComplete => {
                 if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
                     let mut tasks = vec![task];
-                    tasks.extend(self.skipped_delete_toasts(&dialog_page));
+                    tasks.extend(self.held_undo_toasts());
                     match dialog_page {
                         DialogPage::Compress {
                             paths,
@@ -5854,29 +5875,24 @@ impl Application for App {
             Message::UndoTrash(id, recently_trashed) => {
                 self.toasts.remove(id);
 
-                let mut paths = Vec::new();
                 let icon_sizes = self.config.tab.icon_sizes;
 
                 return cosmic::task::future(async move {
-                    match tokio::task::spawn_blocking(move || Location::Trash.scan(icon_sizes))
-                        .await
-                    {
-                        Ok((_parent_item_opt, items)) => {
-                            let entries: Vec<&TrashItem> = items
-                                .iter()
-                                .filter_map(|item| match &item.metadata {
-                                    ItemMetadata::Trash { entry, .. } => Some(entry),
-                                    _ => None,
-                                })
-                                .collect();
-                            paths = newest_trashed(entries, &recently_trashed);
-                        }
-                        Err(err) => {
-                            log::warn!("failed to rescan: {err}");
-                        }
-                    }
+                    // The scan and the reads of the stored copies' identities block.
+                    let items = tokio::task::spawn_blocking(move || {
+                        let (_parent_item_opt, items) = Location::Trash.scan(icon_sizes);
+                        trash_items_of_delete(
+                            &trash_candidates(&items, &recently_trashed),
+                            &recently_trashed,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
+                        log::warn!("failed to rescan: {err}");
+                        Vec::new()
+                    });
 
-                    Message::UndoTrashStart(paths)
+                    Message::UndoTrashStart(items)
                 });
             }
             Message::UndoTrashStart(items) => {
@@ -9366,54 +9382,97 @@ mod tests {
         }
     }
 
-    // A delete that skipped items still offers Undo for what it did trash: not the skipped items
-    // and not the ones the user deleted for good.
+    fn candidate(
+        path: &str,
+        deleted: u64,
+        identity: crate::operation::Identity,
+    ) -> (crate::trash::TrashItem, Option<crate::operation::Identity>) {
+        (trashed_from(path, deleted), Some(identity))
+    }
+
+    // Undo restores the item this delete trashed, found by the identity its path had, and not one
+    // trashed from the same place in the same second or later, nor a hard link of it, which shares
+    // its identity, trashed from another place.
     #[test]
-    fn a_skipped_delete_undoes_only_what_it_trashed() {
-        let failures = [ItemFailure::new(
-            Path::new("/d/b"),
-            Path::new("/d/b"),
-            "busy".to_string(),
-        )];
+    fn undo_restores_the_item_with_the_recorded_identity() {
+        let ours = candidate("/d/a", 10, (1, 1));
+        let tied = candidate("/d/a", 10, (1, 2));
+        let newer = candidate("/d/a", 20, (1, 3));
+        let link = candidate("/d/b", 30, (1, 1));
+        let candidates = [link, newer, ours.clone(), tied];
+
         assert_eq!(
-            super::trashed_by_skipped_delete(
-                &delete_of(&["/d/a", "/d/b", "/d/c"]),
-                &failures,
-                &[PathBuf::from("/d/c")],
-            ),
-            Some(delete_of(&["/d/a"]))
-        );
-        assert_eq!(
-            super::trashed_by_skipped_delete(&delete_of(&["/d/b"]), &failures, &[]),
-            None
-        );
-        assert_eq!(
-            super::trashed_by_skipped_delete(
-                &Operation::PermanentlyDelete {
-                    paths: vec![PathBuf::from("/d/a")].into()
-                },
-                &failures,
-                &[]
-            ),
-            None
+            super::trash_items_of_delete(&candidates, &[(PathBuf::from("/d/a"), Some((1, 1)))]),
+            [ours.0]
         );
     }
 
-    // Undo restores the item this delete trashed, the newest of its path, and not an older one
-    // trashed from the same place.
+    // An item that has left the Trash is not replaced by another of its path: nothing is restored.
     #[test]
-    fn undo_restores_the_newest_trashed_item_of_a_path() {
-        let old = trashed_from("/d/a", 10);
-        let new = trashed_from("/d/a", 20);
-        let oldest = trashed_from("/d/a", 5);
-        let other = trashed_from("/d/b", 30);
-        let items = [old, new.clone(), oldest, other];
+    fn undo_restores_nothing_when_its_item_left_the_trash() {
+        let candidates = [candidate("/d/a", 20, (1, 2)), candidate("/d/a", 10, (1, 5))];
+
+        assert!(
+            super::trash_items_of_delete(&candidates, &[(PathBuf::from("/d/a"), Some((1, 1)))])
+                .is_empty()
+        );
+    }
+
+    // A path reported with no identity falls back to the newest item of the path, not an older
+    // one trashed from the same place.
+    #[test]
+    fn undo_falls_back_to_the_newest_item_without_an_identity() {
+        let old = (trashed_from("/d/a", 10), None);
+        let new = (trashed_from("/d/a", 20), None);
+        let oldest = (trashed_from("/d/a", 5), None);
+        let other = (trashed_from("/d/b", 30), None);
+        let candidates = [old, new.clone(), oldest, other];
 
         assert_eq!(
-            super::newest_trashed(&items, &[PathBuf::from("/d/a")]),
-            [new]
+            super::trash_items_of_delete(&candidates, &[(PathBuf::from("/d/a"), None)]),
+            [new.0]
         );
-        assert!(super::newest_trashed(&items, &[PathBuf::from("/d/none")]).is_empty());
+        assert!(
+            super::trash_items_of_delete(&candidates, &[(PathBuf::from("/d/none"), None)])
+                .is_empty()
+        );
+    }
+
+    // Undo reads the identity of the stored copy of each trash item of any path the delete
+    // reported, where the delete's rename put it, and leaves out the items of other paths.
+    #[cfg(feature = "gvfs")]
+    #[test]
+    fn undo_reads_the_identity_of_each_stored_copy() -> std::io::Result<()> {
+        use crate::trash::{TrashItem, TrashItemSize, item_from_trash_entry};
+        let dir = tempfile::TempDir::new()?;
+        let (ours, theirs) = (dir.path().join("1"), dir.path().join("2"));
+        std::fs::write(&ours, "ours")?;
+        std::fs::write(&theirs, "theirs")?;
+        let size = TrashItemSize::Bytes(4);
+        let items = [(&ours, "/d/a"), (&theirs, "/d/b")].map(|(stored, original)| {
+            item_from_trash_entry(
+                TrashItem::for_test(stored.clone(), PathBuf::from(original), size),
+                size,
+                crate::config::IconSizes::default(),
+            )
+        });
+        let stored = crate::operation::identity(&ours);
+        assert!(stored.is_some(), "the stored copy has no identity to match");
+
+        let candidates = super::trash_candidates(
+            &items,
+            &[
+                (PathBuf::from("/d/a"), stored),
+                (PathBuf::from("/d/c"), None),
+            ],
+        );
+
+        let found: Vec<_> = candidates
+            .iter()
+            .map(|(item, identity)| (item.original_path.clone(), *identity))
+            .collect();
+        assert_eq!(found, [(PathBuf::from("/d/a"), stored)]);
+        Ok(())
     }
 
     // A delete that skipped items offers Undo for what it trashed once the dialog that lists the
@@ -9447,7 +9506,10 @@ mod tests {
                             Path::new("/d/b"),
                             "busy".to_string(),
                         )],
-                        selection: OperationSelection::default(),
+                        selection: OperationSelection {
+                            trashed: vec![(PathBuf::from("/d/a"), None)],
+                            ..OperationSelection::default()
+                        },
                     },
                 },
             ));
@@ -9460,6 +9522,157 @@ mod tests {
                 "not one Undo toast after closer {closer} closed the dialog"
             );
         }
+        Ok(())
+    }
+
+    /// Ends the delete `id` of `/d/a` and `/d/b` with `kind`, under `controller`.
+    fn end_delete(app: &mut super::App, id: u64, controller: Controller, kind: OperationErrorType) {
+        use cosmic::Application;
+        app.pending_operations
+            .insert(id, (delete_of(&["/d/a", "/d/b"]), controller));
+        let _ = app.update(super::Message::PendingError(id, OperationError { kind }));
+    }
+
+    fn trashed_a() -> OperationSelection {
+        OperationSelection {
+            trashed: vec![(PathBuf::from("/d/a"), None)],
+            ..OperationSelection::default()
+        }
+    }
+
+    // A delete that the user cancelled, or that ended with skipped items and was cancelled after,
+    // shows no dialog, and still offers Undo for what it trashed.
+    #[tokio::test]
+    async fn a_cancelled_delete_offers_undo_for_what_it_trashed() -> std::io::Result<()> {
+        for kind in [
+            OperationErrorType::Cancelled {
+                selection: trashed_a(),
+            },
+            OperationErrorType::Skipped {
+                failures: vec![ItemFailure::new(
+                    Path::new("/d/b"),
+                    Path::new("/d/b"),
+                    "busy".to_string(),
+                )],
+                selection: trashed_a(),
+            },
+        ] {
+            let dir = tempfile::TempDir::new()?;
+            let mut app = test_app(&dir);
+            let controller = Controller::default();
+            controller.cancel();
+
+            end_delete(&mut app, 7, controller, kind);
+
+            assert_eq!(undo_toasts(&app), 1);
+        }
+        Ok(())
+    }
+
+    // A delete that completed offers Undo for what it trashed, and none for what the user deleted
+    // for good instead.
+    #[tokio::test]
+    async fn a_completed_delete_offers_undo_only_for_what_it_trashed() -> std::io::Result<()> {
+        use cosmic::Application;
+        for (selection, offered) in [
+            (trashed_a(), 1),
+            (
+                OperationSelection {
+                    deleted: vec![PathBuf::from("/d/a"), PathBuf::from("/d/b")],
+                    ..OperationSelection::default()
+                },
+                0,
+            ),
+        ] {
+            let dir = tempfile::TempDir::new()?;
+            let mut app = test_app(&dir);
+            app.pending_operations
+                .insert(7, (delete_of(&["/d/a", "/d/b"]), Controller::default()));
+
+            let _ = app.update(super::Message::PendingResults(
+                vec![(7, selection)],
+                Vec::new(),
+            ));
+
+            assert_eq!(undo_toasts(&app), offered);
+        }
+        Ok(())
+    }
+
+    // A delete that trashed nothing offers no Undo, whether it was cancelled or skipped its items.
+    #[tokio::test]
+    async fn a_delete_that_trashed_nothing_offers_no_undo() -> std::io::Result<()> {
+        for kind in [
+            OperationErrorType::Cancelled {
+                selection: OperationSelection::default(),
+            },
+            OperationErrorType::Skipped {
+                failures: vec![ItemFailure::new(
+                    Path::new("/d/b"),
+                    Path::new("/d/b"),
+                    "busy".to_string(),
+                )],
+                selection: OperationSelection::default(),
+            },
+        ] {
+            let dir = tempfile::TempDir::new()?;
+            let mut app = test_app(&dir);
+            let controller = Controller::default();
+            controller.cancel();
+
+            end_delete(&mut app, 7, controller, kind);
+
+            assert_eq!(undo_toasts(&app), 0);
+        }
+        Ok(())
+    }
+
+    // A skipped delete holds for its Undo exactly what it reported as trashed, identities
+    // included, while its dialog is open.
+    #[tokio::test]
+    async fn a_skipped_delete_holds_undo_for_exactly_what_it_trashed() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let trashed = vec![(PathBuf::from("/d/a"), Some((1, 2)))];
+
+        end_delete(
+            &mut app,
+            7,
+            Controller::default(),
+            OperationErrorType::Skipped {
+                failures: vec![ItemFailure::new(
+                    Path::new("/d/b"),
+                    Path::new("/d/b"),
+                    "busy".to_string(),
+                )],
+                selection: OperationSelection {
+                    trashed: trashed.clone(),
+                    ..OperationSelection::default()
+                },
+            },
+        );
+
+        assert_eq!(app.undo_after_dialogs, [trashed]);
+        Ok(())
+    }
+
+    // The toast of a completed delete counts what it reported as trashed, not every path it was
+    // given.
+    #[tokio::test]
+    async fn a_completed_delete_counts_only_what_it_trashed() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.pending_operations
+            .insert(7, (delete_of(&["/d/a", "/d/b"]), Controller::default()));
+
+        let _ = app.update(super::Message::PendingResults(
+            vec![(7, trashed_a())],
+            Vec::new(),
+        ));
+
+        let counted = delete_of(&["/d/a"]).toast().expect("a delete has a toast");
+        assert!(format!("{:?}", app.toasts).contains(&format!("{counted:?}")));
         Ok(())
     }
 
@@ -9828,7 +10041,10 @@ mod tests {
                         Path::new(skipped),
                         "busy".to_string(),
                     )],
-                    selection: OperationSelection::default(),
+                    selection: OperationSelection {
+                        trashed: vec![(PathBuf::from(kept), None)],
+                        ..OperationSelection::default()
+                    },
                 },
             },
         ));
@@ -10167,8 +10383,8 @@ mod tests {
         );
     }
 
-    // A delete's toast counts and undoes only what went to the Trash, and a delete whose items
-    // were all deleted for good is a permanent delete.
+    // A delete's history entry keeps only what went to the Trash, and a delete whose items were
+    // all deleted for good is a permanent delete.
     #[test]
     fn a_delete_finishes_as_what_it_did() {
         let (a, b) = (PathBuf::from("/home/a"), PathBuf::from("/home/b"));
@@ -10192,8 +10408,8 @@ mod tests {
         );
     }
 
-    // A finished delete keeps in its history entry, which its toast and Undo also read, only what
-    // went to the Trash; what the user deleted for good there is left out.
+    // A finished delete keeps in its history entry only what went to the Trash; what the user
+    // deleted for good there is left out.
     #[tokio::test]
     async fn a_finished_delete_records_only_what_went_to_the_trash() -> std::io::Result<()> {
         use cosmic::Application;

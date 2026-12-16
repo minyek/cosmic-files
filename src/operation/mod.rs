@@ -399,6 +399,7 @@ fn restored_selection(placed: Vec<PathBuf>) -> OperationSelection {
         selected: placed,
         moved: Vec::new(),
         kept_both: Vec::new(),
+        trashed: Vec::new(),
     }
 }
 
@@ -582,7 +583,7 @@ struct RestoreContext {
 }
 
 /// A file's device and inode number: what it is, whatever path names it.
-type Identity = (u64, u64);
+pub type Identity = (u64, u64);
 
 /// The identity that `meta` describes; None where there are no inode numbers.
 fn identity_of(meta: &fs::Metadata) -> Option<Identity> {
@@ -600,7 +601,7 @@ fn identity_of(meta: &fs::Metadata) -> Option<Identity> {
 
 /// The identity of the entry at `path`, without following a final link; None when it cannot be
 /// read, or where there are no inode numbers.
-fn identity(path: &Path) -> Option<Identity> {
+pub(crate) fn identity(path: &Path) -> Option<Identity> {
     identity_of(&fs::symlink_metadata(path).ok()?)
 }
 
@@ -975,6 +976,80 @@ where
     })
     .await
     .map_err(operation_error_from_join)?
+}
+
+/// What a delete has done so far: the paths it deleted for good and the ones it moved to the
+/// Trash, each with its identity from just before.
+#[derive(Default)]
+struct Deleted {
+    for_good: Vec<PathBuf>,
+    trashed: Vec<(PathBuf, Option<Identity>)>,
+}
+
+impl Deleted {
+    /// What the delete has done so far, as its selection. It copies the lists, so that a cancel
+    /// which ends the delete after the run has read them still reports them.
+    fn selection(this: &std::sync::Mutex<Self>) -> OperationSelection {
+        let this = this
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        OperationSelection {
+            deleted: this.for_good.clone(),
+            trashed: this.trashed.clone(),
+            ..OperationSelection::default()
+        }
+    }
+}
+
+/// Moves each of `paths` to the Trash `B`, with the handling of `perform_items`, and reports what
+/// it did, also when it is cancelled, so that Undo can restore exactly the items it trashed.
+async fn trash_paths<B: TrashExt + 'static>(
+    paths: Vec<PathBuf>,
+    msg_tx: Arc<TokioMutex<Sender<Message>>>,
+    controller: Controller,
+) -> Result<OperationSelection, OperationError> {
+    let done = Arc::new(std::sync::Mutex::new(Deleted::default()));
+    let (attempting, selecting) = (Arc::clone(&done), Arc::clone(&done));
+    let result = perform_items(
+        paths,
+        msg_tx,
+        controller.clone(),
+        |path| (ItemAction::Delete, path.clone()),
+        move |path: PathBuf, mode| {
+            match mode {
+                AttemptMode::Normal => {
+                    let before = identity(&path);
+                    B::trash(&path)?;
+                    attempting
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .trashed
+                        .push((path, before));
+                }
+                AttemptMode::Permanently => {
+                    remove_path(path.clone()).map_err(|err| err.to_string())?;
+                    attempting
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .for_good
+                        .push(path);
+                }
+            }
+            Ok::<(), String>(())
+        },
+        move |_| Deleted::selection(&selecting),
+    )
+    .await;
+    match result {
+        // A cancel reports what the delete had trashed, as a move's does, whether it stopped the
+        // run or came once the run had ended.
+        Err(_) if controller.is_cancelled() => Err(OperationError {
+            kind: OperationErrorType::Cancelled {
+                selection: Deleted::selection(&done),
+            },
+        }),
+        other => other,
+    }
 }
 
 /// Deletes each of `items` from the Trash `B` for good, with the handling of `perform_items`.
@@ -1573,6 +1648,10 @@ pub struct OperationSelection {
     pub kept_both: Vec<(PathBuf, PathBuf)>,
     // Paths a delete to the Trash deleted for good instead, at the user's Delete permanently.
     pub deleted: Vec<PathBuf>,
+    // Paths a delete moved to the Trash, each with the device and inode it had just before, which
+    // the trashed item keeps (a trash takes an item by rename), so that Undo finds this delete's
+    // item. None where the identity could not be read.
+    pub trashed: Vec<(PathBuf, Option<Identity>)>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -2043,6 +2122,7 @@ impl Operation {
                                 selected: vec![to.clone()],
                                 moved: Vec::new(),
                                 kept_both: Vec::new(),
+                                trashed: Vec::new(),
                             };
 
                             let mut staged = crate::atomic_file::stage(&to)
@@ -2219,34 +2299,7 @@ impl Operation {
                 copy_or_move(paths, to, Method::Copy, msg_tx, controller).await
             }
             Self::Delete { paths } => {
-                let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
-                let removed = Arc::clone(&deleted);
-                perform_items(
-                    paths,
-                    msg_tx.clone(),
-                    controller.clone(),
-                    |path| (ItemAction::Delete, path.clone()),
-                    move |path: PathBuf, mode| match mode {
-                        AttemptMode::Normal => Trash::trash(path),
-                        AttemptMode::Permanently => {
-                            remove_path(path.clone()).map_err(|err| err.to_string())?;
-                            removed
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(path);
-                            Ok(())
-                        }
-                    },
-                    move |_| OperationSelection {
-                        deleted: std::mem::take(
-                            &mut *deleted
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner),
-                        ),
-                        ..OperationSelection::default()
-                    },
-                )
-                .await
+                trash_paths::<Trash>(paths, msg_tx.clone(), controller.clone()).await
             }
             Self::DeleteTrash { items } => {
                 purge_trash_items::<Trash>(items, msg_tx.clone(), controller.clone()).await
@@ -2336,6 +2389,7 @@ impl Operation {
                         selected: vec![path],
                         moved: Vec::new(),
                         kept_both: Vec::new(),
+                        trashed: Vec::new(),
                     })
                 })
             }
@@ -2361,6 +2415,7 @@ impl Operation {
                         selected: vec![path],
                         moved: Vec::new(),
                         kept_both: Vec::new(),
+                        trashed: Vec::new(),
                     })
                 })
             }
@@ -2406,6 +2461,7 @@ impl Operation {
                         selected: vec![to],
                         moved: Vec::new(),
                         kept_both: Vec::new(),
+                        trashed: Vec::new(),
                     })
                 })
             }
@@ -2480,6 +2536,7 @@ impl Operation {
                     selected: vec![path],
                     moved: Vec::new(),
                     kept_both: Vec::new(),
+                    trashed: Vec::new(),
                 })
             }
         };
@@ -4656,6 +4713,261 @@ mod tests {
         assert!(result.is_err());
         assert!(controller.is_cancelled());
         assert!(!controller.is_failed());
+        Ok(())
+    }
+
+    /// A Trash that moves a path by rename into a `trashed` folder beside it and refuses one named
+    /// `broken-…`. It stands in for the gio Trash, the user's own, which a test must never fill.
+    struct RenamingTrash;
+
+    impl TrashExt for RenamingTrash {
+        fn entries() -> usize {
+            unimplemented!()
+        }
+
+        fn list() -> Result<Vec<TrashItem>, String> {
+            unimplemented!()
+        }
+
+        fn purge(_item: TrashItem) -> Result<(), String> {
+            unimplemented!()
+        }
+
+        fn restore_to(_item: TrashItem, _dest: &Path) -> Result<(), String> {
+            unimplemented!()
+        }
+
+        fn trash<P: AsRef<Path>>(path: P) -> Result<(), String> {
+            let path = path.as_ref();
+            let name = path.file_name().ok_or("no name")?;
+            if name.to_string_lossy().starts_with("broken-") {
+                return Err("the Trash refused it".into());
+            }
+            let folder = path.parent().ok_or("no folder")?.join("trashed");
+            fs::create_dir_all(&folder).map_err(|err| err.to_string())?;
+            fs::rename(path, folder.join(name)).map_err(|err| err.to_string())
+        }
+
+        fn scan(_sizes: IconSizes) -> Vec<Item> {
+            unimplemented!()
+        }
+
+        fn scan_search<F: Fn(SearchItem) -> bool + Sync>(_callback: F, _regex: &Regex) {
+            unimplemented!()
+        }
+    }
+
+    /// Files named `names` in a new folder, as the paths of a delete.
+    fn files_to_delete(names: &[&str]) -> io::Result<(tempfile::TempDir, Vec<PathBuf>)> {
+        let root = empty_fs()?;
+        let paths = names
+            .iter()
+            .map(|name| {
+                let path = root.path().join(name);
+                fs::write(&path, name)?;
+                Ok(path)
+            })
+            .collect::<io::Result<_>>()?;
+        Ok((root, paths))
+    }
+
+    /// Deletes `paths` to a `RenamingTrash`, answering each item error with `on_error`.
+    async fn trash_answering(
+        paths: Vec<PathBuf>,
+        on_error: ErrorResolution,
+    ) -> (Result<OperationSelection, OperationError>, Controller) {
+        let controller = Controller::default();
+        let result =
+            trash_answering_under::<RenamingTrash>(paths, on_error, controller.clone()).await;
+        (result, controller)
+    }
+
+    /// Deletes `paths` to the Trash `B` under `controller`, answering each item error with
+    /// `on_error`.
+    async fn trash_answering_under<B: TrashExt + 'static>(
+        paths: Vec<PathBuf>,
+        on_error: ErrorResolution,
+        controller: Controller,
+    ) -> Result<OperationSelection, OperationError> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let run = super::trash_paths::<B>(paths, sync::Mutex::new(tx).into(), controller);
+        let answering = async move {
+            while let Some(msg) = rx.next().await {
+                match msg {
+                    Message::DialogPush(DialogPage::ItemError { tx, .. }, _) => tx
+                        .send(on_error)
+                        .await
+                        .expect("the delete waits for the answer"),
+                    other => panic!("unexpected message {other:?}"),
+                }
+            }
+        };
+        let (result, ()) = future::join(run, answering).await;
+        result
+    }
+
+    fn trashed_paths(selection: &OperationSelection) -> Vec<&Path> {
+        selection
+            .trashed
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect()
+    }
+
+    // A delete reports each path it trashed with the identity the path had just before, which the
+    // trashed item keeps, so that Undo can tell this delete's item from another of the same path.
+    #[test(compio::test)]
+    async fn a_delete_reports_each_trashed_path_with_the_identity_it_had() -> io::Result<()> {
+        let (_root, paths) = files_to_delete(&["a", "b"])?;
+        let before: Vec<_> = paths
+            .iter()
+            .map(|path| (path.clone(), super::identity(path)))
+            .collect();
+
+        let (result, _) = trash_answering(paths, ErrorResolution::Cancel).await;
+
+        let selection = result.expect("the delete succeeds");
+        assert_eq!(selection.trashed, before);
+        #[cfg(unix)]
+        assert!(
+            selection
+                .trashed
+                .iter()
+                .all(|(_, identity)| identity.is_some())
+        );
+        Ok(())
+    }
+
+    // A delete that is cancelled part-way reports what it had trashed.
+    #[test(compio::test)]
+    async fn a_cancelled_delete_reports_what_it_trashed() -> io::Result<()> {
+        let (_root, paths) = files_to_delete(&["a", "broken-b", "c"])?;
+
+        let (result, controller) = trash_answering(paths.clone(), ErrorResolution::Cancel).await;
+
+        let Err(OperationError {
+            kind: OperationErrorType::Cancelled { selection },
+        }) = result
+        else {
+            panic!("expected a cancelled delete, got {result:?}");
+        };
+        assert!(controller.is_cancelled());
+        assert_eq!(trashed_paths(&selection), [paths[0].as_path()]);
+        assert!(paths[2].exists(), "the item after the cancel was trashed");
+        Ok(())
+    }
+
+    // A delete that ends with skipped items reports what it trashed, not the skipped items.
+    #[test(compio::test)]
+    async fn a_skipped_delete_reports_what_it_trashed() -> io::Result<()> {
+        let (_root, paths) = files_to_delete(&["a", "broken-b", "c"])?;
+
+        let (result, _) = trash_answering(paths.clone(), ErrorResolution::Skip(false)).await;
+
+        let Err(OperationError {
+            kind: OperationErrorType::Skipped { selection, .. },
+        }) = result
+        else {
+            panic!("expected skipped items, got {result:?}");
+        };
+        assert_eq!(
+            trashed_paths(&selection),
+            [paths[0].as_path(), paths[2].as_path()]
+        );
+        Ok(())
+    }
+
+    // A path that the user deleted for good instead is reported as deleted, never as trashed.
+    #[test(compio::test)]
+    async fn a_permanently_deleted_path_is_not_reported_as_trashed() -> io::Result<()> {
+        let (_root, paths) = files_to_delete(&["a", "broken-b"])?;
+
+        let (result, _) = trash_answering(paths.clone(), ErrorResolution::DeletePermanently).await;
+
+        let selection = result.expect("the delete succeeds");
+        assert_eq!(trashed_paths(&selection), [paths[0].as_path()]);
+        assert_eq!(selection.deleted, [paths[1].clone()]);
+        assert!(!paths[1].exists());
+        Ok(())
+    }
+
+    /// The delete that `CancellingTrash` cancels.
+    static CANCELLED_BY_TRASH: std::sync::Mutex<Option<Controller>> = std::sync::Mutex::new(None);
+
+    /// A `RenamingTrash` that cancels the delete in `CANCELLED_BY_TRASH` as it takes an item named
+    /// `cancel-…`, as the user's Cancel does while that item goes to the Trash.
+    struct CancellingTrash;
+
+    impl TrashExt for CancellingTrash {
+        fn entries() -> usize {
+            unimplemented!()
+        }
+
+        fn list() -> Result<Vec<TrashItem>, String> {
+            unimplemented!()
+        }
+
+        fn purge(_item: TrashItem) -> Result<(), String> {
+            unimplemented!()
+        }
+
+        fn restore_to(_item: TrashItem, _dest: &Path) -> Result<(), String> {
+            unimplemented!()
+        }
+
+        fn trash<P: AsRef<Path>>(path: P) -> Result<(), String> {
+            let path = path.as_ref();
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("cancel-"))
+            {
+                CANCELLED_BY_TRASH
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .expect("a delete to cancel")
+                    .cancel();
+            }
+            RenamingTrash::trash(path)
+        }
+
+        fn scan(_sizes: IconSizes) -> Vec<Item> {
+            unimplemented!()
+        }
+
+        fn scan_search<F: Fn(SearchItem) -> bool + Sync>(_callback: F, _regex: &Regex) {
+            unimplemented!()
+        }
+    }
+
+    // A cancel made while the last item goes to the Trash, in a delete that skipped an earlier
+    // item, comes after the run has ended and read what it did: what the delete trashed is still
+    // reported.
+    #[test(compio::test)]
+    async fn a_delete_cancelled_at_its_last_item_reports_what_it_trashed() -> io::Result<()> {
+        let (_root, paths) = files_to_delete(&["a", "broken-b", "cancel-c"])?;
+        let controller = Controller::default();
+        *CANCELLED_BY_TRASH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(controller.clone());
+
+        let result = trash_answering_under::<CancellingTrash>(
+            paths.clone(),
+            ErrorResolution::Skip(false),
+            controller,
+        )
+        .await;
+
+        let Err(OperationError {
+            kind: OperationErrorType::Cancelled { selection },
+        }) = result
+        else {
+            panic!("expected a cancelled delete, got {result:?}");
+        };
+        assert_eq!(
+            trashed_paths(&selection),
+            [paths[0].as_path(), paths[2].as_path()]
+        );
         Ok(())
     }
 
