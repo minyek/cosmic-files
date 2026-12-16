@@ -431,12 +431,15 @@ impl<M: Send + 'static> Dialog<M> {
 #[derive(Clone, Debug)]
 enum DialogPage {
     NewFolder {
+        /// Tells this dialog from one that has closed: its view stamps its messages with it.
+        serial: u64,
         parent: PathBuf,
         name: String,
         /// A create that already failed, shown until the name is edited.
         error: Option<String>,
     },
     Replace {
+        serial: u64,
         request: widget::Id,
         filename: String,
         path: PathBuf,
@@ -444,22 +447,16 @@ enum DialogPage {
 }
 
 impl DialogPage {
-    /// Whether `update` is an update of this dialog: the same kind and the same dialog (for a new
-    /// folder its parent, for a Replace its request), so that one from a dialog that has closed is
-    /// not taken for the dialog behind it.
+    /// Whether `update` is an update of this dialog: the same kind and the same serial, so that one
+    /// from a dialog that has closed is not taken for the dialog behind it.
     fn is_updated_by(&self, update: &Self) -> bool {
-        match (self, update) {
-            (
-                Self::NewFolder { parent, .. },
-                Self::NewFolder {
-                    parent: other_parent,
-                    ..
-                },
-            ) => parent == other_parent,
-            (Self::Replace { request, .. }, Self::Replace { request: other, .. }) => {
-                request == other
-            }
-            _ => false,
+        std::mem::discriminant(self) == std::mem::discriminant(update)
+            && self.serial() == update.serial()
+    }
+
+    fn serial(&self) -> u64 {
+        match self {
+            Self::NewFolder { serial, .. } | Self::Replace { serial, .. } => *serial,
         }
     }
 }
@@ -496,6 +493,9 @@ enum Message {
     Config(Config),
     DialogCancel,
     DialogComplete,
+    /// A message of the dialog with this serial, which the dialog ignores once that dialog has
+    /// closed.
+    ForDialog(u64, Box<Message>),
     DialogUpdate(DialogPage),
     Escape,
     Filename(String),
@@ -609,6 +609,8 @@ struct App {
     choices: Vec<DialogChoice>,
     context_page: ContextPage,
     dialog_pages: VecDeque<DialogPage>,
+    /// The serial of the last dialog made.
+    dialog_serial: u64,
     dialog_text_input: widget::Id,
     filters: Vec<DialogFilter>,
     filter_selected: Option<usize>,
@@ -645,6 +647,12 @@ impl App {
         self.save_request.invalidate();
         self.dialog_pages
             .retain(|page| !matches!(page, DialogPage::Replace { .. }));
+    }
+
+    /// A serial that no dialog of this picker has had, for a dialog about to be queued.
+    fn next_dialog_serial(&mut self) -> u64 {
+        self.dialog_serial += 1;
+        self.dialog_serial
     }
 
     fn check_save(&mut self, path: PathBuf, replace: bool) -> Task<Message> {
@@ -1177,6 +1185,7 @@ impl Application for App {
             choices: Vec::new(),
             context_page: ContextPage::Preview(None, PreviewKind::Selected),
             dialog_pages: VecDeque::new(),
+            dialog_serial: 0,
             dialog_text_input: widget::Id::new("Dialog Text Input"),
             filters: Vec::new(),
             filter_selected: None,
@@ -1260,6 +1269,7 @@ impl Application for App {
 
         let dialog = match dialog_page {
             DialogPage::NewFolder {
+                serial,
                 parent,
                 name,
                 error,
@@ -1319,6 +1329,7 @@ impl Application for App {
                                 .id(self.dialog_text_input.clone())
                                 .on_input(move |name| {
                                     Message::DialogUpdate(DialogPage::NewFolder {
+                                        serial: *serial,
                                         parent: parent.clone(),
                                         name,
                                         error: None,
@@ -1344,7 +1355,11 @@ impl Application for App {
                 ),
         };
 
-        Some(dialog.into())
+        // What the dialog sends is stamped with its serial, so that a click or a key that reaches
+        // the app after the dialog has closed does not answer the dialog behind it.
+        let serial = dialog_page.serial();
+        let dialog: Element<'_, Message> = dialog.into();
+        Some(dialog.map(move |message| Message::ForDialog(serial, Box::new(message))))
     }
 
     fn footer(&self) -> Option<Element<'_, Message>> {
@@ -1539,6 +1554,12 @@ impl Application for App {
                     return self.update_config();
                 }
             }
+            Message::ForDialog(serial, message) => {
+                if self.dialog_pages.front().map(DialogPage::serial) == Some(serial) {
+                    return self.update(*message);
+                }
+                log::debug!("ignored a message of dialog {serial}, which has closed");
+            }
             Message::DialogCancel => {
                 if matches!(
                     self.dialog_pages.pop_front(),
@@ -1632,7 +1653,9 @@ impl Application for App {
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                        let serial = self.next_dialog_serial();
                         self.dialog_pages.push_front(DialogPage::NewFolder {
+                            serial,
                             parent,
                             name,
                             error: Some(error),
@@ -1758,9 +1781,11 @@ impl Application for App {
             Message::NewFolder => {
                 self.navigation.invalidate();
                 self.invalidate_save();
-                if let Some(path) = self.tab.location.path_opt() {
+                if let Some(parent) = self.tab.location.path_opt().cloned() {
+                    let serial = self.next_dialog_serial();
                     self.dialog_pages.push_back(DialogPage::NewFolder {
-                        parent: path.clone(),
+                        serial,
+                        parent,
                         name: String::new(),
                         error: None,
                     });
@@ -1883,7 +1908,9 @@ impl Application for App {
                         Location::Path(path),
                     )));
                 } else if !replace && existing.is_some() {
+                    let serial = self.next_dialog_serial();
                     self.dialog_pages.push_back(DialogPage::Replace {
+                        serial,
                         request: self.save_request.begin(),
                         filename: path
                             .file_name()
@@ -2393,11 +2420,21 @@ mod tests {
         window,
     };
 
-    fn new_folder(parent: &str, name: &str) -> DialogPage {
+    fn new_folder(serial: u64, name: &str) -> DialogPage {
         DialogPage::NewFolder {
-            parent: parent.into(),
+            serial,
+            parent: "/d".into(),
             name: name.into(),
             error: None,
+        }
+    }
+
+    fn replace_dialog(serial: u64, path: std::path::PathBuf) -> DialogPage {
+        DialogPage::Replace {
+            serial,
+            request: cosmic::widget::Id::new("save"),
+            filename: "a".into(),
+            path,
         }
     }
 
@@ -2405,34 +2442,22 @@ mod tests {
     // and one from the front dialog replaces it.
     #[test]
     fn a_chooser_update_from_a_closed_dialog_leaves_the_front_dialog() {
-        let mut pages = std::collections::VecDeque::from([DialogPage::Replace {
-            request: cosmic::widget::Id::new("save"),
-            filename: "a".into(),
-            path: "/d/a".into(),
-        }]);
+        let mut pages = std::collections::VecDeque::from([replace_dialog(1, "/d/a".into())]);
 
-        assert!(!super::update_front_dialog(
-            &mut pages,
-            new_folder("/d", "x")
-        ));
+        assert!(!super::update_front_dialog(&mut pages, new_folder(1, "x")));
         assert!(matches!(pages.front(), Some(DialogPage::Replace { .. })));
 
-        let mut pages = std::collections::VecDeque::from([new_folder("/d", "")]);
-        assert!(!super::update_front_dialog(
-            &mut pages,
-            new_folder("/e", "x")
-        ));
-        assert!(super::update_front_dialog(
-            &mut pages,
-            new_folder("/d", "x")
-        ));
+        // Two New folder dialogs queued: the update of the one that closed is not the second's.
+        let mut pages = std::collections::VecDeque::from([new_folder(2, "")]);
+        assert!(!super::update_front_dialog(&mut pages, new_folder(1, "x")));
+        assert!(super::update_front_dialog(&mut pages, new_folder(2, "x")));
         assert!(matches!(
             pages.front(),
             Some(DialogPage::NewFolder { name, .. }) if name == "x"
         ));
         assert!(!super::update_front_dialog(
             &mut std::collections::VecDeque::new(),
-            new_folder("/d", "x")
+            new_folder(1, "x")
         ));
     }
 
@@ -2441,17 +2466,76 @@ mod tests {
     async fn a_chooser_update_through_update_leaves_another_front_dialog() -> io::Result<()> {
         let dir = TempDir::new()?;
         let mut app = save_dialog(&dir, "a");
-        app.dialog_pages.push_back(DialogPage::Replace {
-            request: cosmic::widget::Id::new("save"),
-            filename: "a".into(),
-            path: dir.path().join("a"),
-        });
+        app.dialog_pages
+            .push_back(replace_dialog(1, dir.path().join("a")));
 
-        let _ = app.update(Message::DialogUpdate(new_folder("/d", "x")));
+        let _ = app.update(Message::DialogUpdate(new_folder(1, "x")));
 
         assert!(matches!(
             app.dialog_pages.front(),
             Some(DialogPage::Replace { .. })
+        ));
+        Ok(())
+    }
+
+    // An answer that a dialog sends after it has closed does not answer the dialog behind it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chooser_answer_from_a_closed_dialog_leaves_the_dialog_behind() -> io::Result<()> {
+        let dir = TempDir::new()?;
+        let mut app = save_dialog(&dir, "a");
+        let _ = app.update(Message::NewFolder);
+        let _ = app.update(Message::NewFolder);
+        let [first, second] = [0, 1].map(|i| app.dialog_pages[i].serial());
+        assert_ne!(first, second);
+        let answer = |serial, message| Message::ForDialog(serial, Box::new(message));
+
+        let _ = app.update(answer(first, Message::DialogCancel));
+        assert_eq!(app.dialog_pages.len(), 1);
+        let _ = app.update(answer(first, Message::DialogCancel));
+        let _ = app.update(answer(first, Message::DialogComplete));
+
+        assert_eq!(
+            app.dialog_pages.front().map(DialogPage::serial),
+            Some(second),
+            "a stale answer closed the dialog behind"
+        );
+        let _ = app.update(answer(second, Message::DialogCancel));
+        assert!(app.dialog_pages.is_empty());
+        Ok(())
+    }
+
+    // A Replace question takes only its own answer: a stale answer from a dialog that has closed
+    // does not confirm it, and its own confirmation accepts the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chooser_replace_takes_only_its_own_answer() -> io::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("report.pdf");
+        std::fs::write(&path, b"pdf")?;
+        let mut app = save_dialog(&dir, "report.pdf");
+        let answer = |serial, message| Message::ForDialog(serial, Box::new(message));
+        let _ = app.update(Message::NewFolder);
+        let closed = app.dialog_pages[0].serial();
+        let _ = app.update(answer(closed, Message::DialogCancel));
+        let checked = task_result(app.update(Message::Save(false))).await;
+        let _ = app.update(checked);
+        let question = app
+            .dialog_pages
+            .front()
+            .map(DialogPage::serial)
+            .expect("saving over a file asks first");
+
+        let _ = app.update(answer(closed, Message::DialogComplete));
+        assert!(
+            matches!(app.dialog_pages.front(), Some(DialogPage::Replace { .. })),
+            "a stale answer confirmed the Replace question"
+        );
+
+        let confirm = app.update(answer(question, Message::DialogComplete));
+        let confirmed = task_result(confirm).await;
+        let _ = app.update(confirmed);
+        assert!(matches!(
+            &app.result_opt,
+            Some(DialogResult::Open(paths)) if paths == &[path]
         ));
         Ok(())
     }
