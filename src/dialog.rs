@@ -443,6 +443,38 @@ enum DialogPage {
     },
 }
 
+impl DialogPage {
+    /// Whether `update` is an update of this dialog: the same kind and the same dialog (for a new
+    /// folder its parent, for a Replace its request), so that one from a dialog that has closed is
+    /// not taken for the dialog behind it.
+    fn is_updated_by(&self, update: &Self) -> bool {
+        match (self, update) {
+            (
+                Self::NewFolder { parent, .. },
+                Self::NewFolder {
+                    parent: other_parent,
+                    ..
+                },
+            ) => parent == other_parent,
+            (Self::Replace { request, .. }, Self::Replace { request: other, .. }) => {
+                request == other
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Replaces the front of `pages` by `page` only when `page` is an update of it. Whether it did.
+fn update_front_dialog(pages: &mut VecDeque<DialogPage>, page: DialogPage) -> bool {
+    match pages.front_mut() {
+        Some(front) if front.is_updated_by(&page) => {
+            *front = page;
+            true
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Flags {
     kind: DialogKind,
@@ -1552,9 +1584,7 @@ impl Application for App {
                 }
             }
             Message::DialogUpdate(dialog_page) => {
-                if !self.dialog_pages.is_empty() {
-                    self.dialog_pages[0] = dialog_page;
-                }
+                update_front_dialog(&mut self.dialog_pages, dialog_page);
             }
             Message::Escape => return self.on_escape(),
             Message::Filename(new_filename) => {
@@ -2362,6 +2392,69 @@ mod tests {
         App, Application, Config, Core, DialogKind, DialogPage, DialogResult, Flags, Message,
         window,
     };
+
+    fn new_folder(parent: &str, name: &str) -> DialogPage {
+        DialogPage::NewFolder {
+            parent: parent.into(),
+            name: name.into(),
+            error: None,
+        }
+    }
+
+    // An update that a dialog sends after it has closed leaves the dialog now in front as it was,
+    // and one from the front dialog replaces it.
+    #[test]
+    fn a_chooser_update_from_a_closed_dialog_leaves_the_front_dialog() {
+        let mut pages = std::collections::VecDeque::from([DialogPage::Replace {
+            request: cosmic::widget::Id::new("save"),
+            filename: "a".into(),
+            path: "/d/a".into(),
+        }]);
+
+        assert!(!super::update_front_dialog(
+            &mut pages,
+            new_folder("/d", "x")
+        ));
+        assert!(matches!(pages.front(), Some(DialogPage::Replace { .. })));
+
+        let mut pages = std::collections::VecDeque::from([new_folder("/d", "")]);
+        assert!(!super::update_front_dialog(
+            &mut pages,
+            new_folder("/e", "x")
+        ));
+        assert!(super::update_front_dialog(
+            &mut pages,
+            new_folder("/d", "x")
+        ));
+        assert!(matches!(
+            pages.front(),
+            Some(DialogPage::NewFolder { name, .. }) if name == "x"
+        ));
+        assert!(!super::update_front_dialog(
+            &mut std::collections::VecDeque::new(),
+            new_folder("/d", "x")
+        ));
+    }
+
+    // The chooser's own update takes only an update of the dialog in front.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chooser_update_through_update_leaves_another_front_dialog() -> io::Result<()> {
+        let dir = TempDir::new()?;
+        let mut app = save_dialog(&dir, "a");
+        app.dialog_pages.push_back(DialogPage::Replace {
+            request: cosmic::widget::Id::new("save"),
+            filename: "a".into(),
+            path: dir.path().join("a"),
+        });
+
+        let _ = app.update(Message::DialogUpdate(new_folder("/d", "x")));
+
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(DialogPage::Replace { .. })
+        ));
+        Ok(())
+    }
 
     fn save_dialog(dir: &TempDir, filename: &str) -> App {
         let window_id = window::Id::unique();
