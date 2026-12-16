@@ -118,12 +118,14 @@ File operations no longer overwrite or truncate files unexpectedly, and they rep
 - A move onto a drive that cannot refuse to replace a file (NFS, and FUSE drives such as rclone mounts) asks too when another program creates a file or folder at the destination while the move runs: it takes the name first and then renames over it. A program that writes into that name, or renames its own file or an empty folder onto it, in the instant between those two steps still loses it; on an rclone mount, which moves a folder onto the taken name file by file, so does a program that creates a file in that folder, under a name the moved folder also holds, while the folder moves. ([#80](https://github.com/minyek/cosmic-files/issues/80))
 - Moving two items with the same name into one folder asks before the second replaces the first, and a move asks when another program creates a file or folder at its destination while it runs. ([#73](https://github.com/minyek/cosmic-files/issues/73))
 - A delete that skipped some items offers Undo for the ones it moved to the Trash once the dialog listing the skipped items, and any dialog waiting behind it, has closed, and Undo restores the item that delete trashed, not an older one from the same place. ([#79](https://github.com/minyek/cosmic-files/issues/79))
+- A toast of a finished operation is held while a dialog or the gallery hides it and shown in full once it closes, including one that a dialog hides within its time; and an update sent by a dialog that has just closed no longer replaces the dialog behind it, in the app and in the file chooser. ([#114](https://github.com/minyek/cosmic-files/issues/114))
 - Undo of a delete restores exactly the item that delete trashed, found by the identity of its file, also when the same path was trashed again within the same second or later; and a delete that is cancelled part-way offers Undo for the items it had trashed, as one that skipped items does. ([#117](https://github.com/minyek/cosmic-files/issues/117))
 
 ### Known limits
 
 - Two restores running at once each guard only what they put back themselves: Replace for all in one can replace an item the other has just restored. ([#113](https://github.com/minyek/cosmic-files/issues/113))
 - Replace for all in a restore recognises what it put back by path and by device and inode, so a folder mounted at a second place (a bind mount) hides it: reached through the other mount, an item it put back can be replaced without a question. ([#113](https://github.com/minyek/cosmic-files/issues/113))
+- A toast closed with its close button comes back for its full time when a dialog or the gallery opens within its five seconds and then closes. ([#114](https://github.com/minyek/cosmic-files/issues/114))
 
 ### New features and improvements
 
