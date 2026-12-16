@@ -1080,8 +1080,26 @@ fn expand_sources(sources: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Whether `path` can be read into an archive, through a symbolic link as the archive's writer
-/// reads it: a file opens and a folder lists. Neither writer can archive anything else.
-fn check_readable(path: &Path) -> io::Result<()> {
+/// reads it: a file opens and a folder lists. Neither writer can archive anything else. A zip also
+/// needs the path below `relative_root` to be the UTF-8 name of an entry, which a tar names with
+/// the bytes of the path.
+fn check_archivable(
+    path: &Path,
+    archive_type: crate::app::ArchiveType,
+    relative_root: Option<&Path>,
+) -> io::Result<()> {
+    if archive_type == crate::app::ArchiveType::Zip
+        && let Some(relative) = relative_root.and_then(|root| path.strip_prefix(root).ok())
+        && relative.to_str().is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "path {} cannot be represented in a ZIP archive",
+                path.display()
+            ),
+        ));
+    }
     let metadata = fs::metadata(path)?;
     if metadata.is_dir() {
         fs::read_dir(path).map(drop)
@@ -1870,17 +1888,27 @@ impl Operation {
                     let msg_tx = msg_tx.clone();
                     let controller = controller.clone();
                     let sources = sources.clone();
+                    let relative_root = to.parent().map(Path::to_path_buf);
                     compio::runtime::spawn(async move {
                         run_items(
                             expand_sources(&sources),
                             &controller,
                             ask_through(msg_tx),
                             |path| (ItemAction::Compress, path.clone()),
-                            |path, _| async move {
-                                compio::runtime::spawn_blocking(move || check_readable(&path))
+                            |path, _| {
+                                let relative_root = relative_root.clone();
+                                async move {
+                                    compio::runtime::spawn_blocking(move || {
+                                        check_archivable(
+                                            &path,
+                                            archive_type,
+                                            relative_root.as_deref(),
+                                        )
+                                    })
                                     .await
                                     .map_err(join_failure)?
                                     .map_err(Box::<dyn Error>::from)
+                                }
                             },
                         )
                         .await
@@ -5700,6 +5728,83 @@ mod tests {
             }
         };
         assert_eq!(names, ["good.txt"]);
+        Ok(())
+    }
+
+    // A source whose name is not valid UTF-8 cannot be an entry of a zip: it asks and, once
+    // skipped, is left out; a tar names it with the bytes of its path, so it asks nothing.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_source_with_a_non_utf8_name_is_asked_about_for_a_zip_only() -> io::Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        for archive_type in [crate::app::ArchiveType::Zip, crate::app::ArchiveType::Tgz] {
+            let dir = empty_fs()?;
+            let good = dir.path().join("good.txt");
+            fs::write(&good, b"good")?;
+            let odd = dir.path().join(OsStr::from_bytes(b"odd\xff.txt"));
+            fs::write(&odd, b"odd")?;
+            let target = dir
+                .path()
+                .join(format!("archive{}", archive_type.extension()));
+            let (result, asked) = perform_asking_items(
+                Operation::Compress {
+                    paths: vec![good, odd.clone()],
+                    to: target.clone(),
+                    archive_type,
+                    password: None,
+                },
+                ErrorResolution::Skip(false),
+            )
+            .await;
+
+            if archive_type == crate::app::ArchiveType::Zip {
+                let err = result.expect_err("the source is listed as skipped");
+                assert_eq!(skipped_paths(&err), [odd.clone()]);
+                assert_eq!(asked, [odd]);
+                let mut archive = zip::ZipArchive::new(fs::File::open(&target)?)?;
+                assert_eq!(archive.len(), 1);
+                assert_eq!(archive.by_index(0)?.name()?, "good.txt");
+            } else {
+                result.expect("a tar holds a name of any bytes");
+                assert!(asked.is_empty(), "{asked:?}");
+                let decoder = flate2::read::GzDecoder::new(fs::File::open(&target)?);
+                let count = tar::Archive::new(decoder).entries()?.count();
+                assert_eq!(count, 2);
+            }
+        }
+        Ok(())
+    }
+
+    // A zip names each entry by its path below the archive's folder, so files whose names are
+    // valid UTF-8 are archived without a question also in a folder whose own name is not.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_zip_in_a_folder_whose_name_is_not_utf8_asks_nothing() -> io::Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = empty_fs()?;
+        let dir = root.path().join(OsStr::from_bytes(b"dir\xff"));
+        fs::create_dir(&dir)?;
+        let source = dir.join("good.txt");
+        fs::write(&source, b"good")?;
+        let target = dir.join("archive.zip");
+        let (result, asked) = perform_asking_items(
+            Operation::Compress {
+                paths: vec![source],
+                to: target.clone(),
+                archive_type: crate::app::ArchiveType::Zip,
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        result.expect("the name below the archive's folder is valid UTF-8");
+        assert!(asked.is_empty(), "{asked:?}");
+        let mut archive = zip::ZipArchive::new(fs::File::open(&target)?)?;
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive.by_index(0)?.name()?, "good.txt");
         Ok(())
     }
 
