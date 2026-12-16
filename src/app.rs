@@ -5849,20 +5849,14 @@ impl App {
 
     /// Once nothing is pending, asks the app to exit, which it does when its window is closed,
     /// closing the in-progress notification on the way out. The desktop has no window to close
-    /// and stays, so it closes the notification at once.
+    /// and shows no in-progress notification, so it is asked nothing.
     fn update_notification(&mut self) -> Task<Message> {
         if !self.pending_operations.is_empty() {
             return Task::none();
         }
         match self.mode {
             Mode::App => Task::done(cosmic::action::app(Message::MaybeExit)),
-            Mode::Desktop => {
-                #[cfg(feature = "notify")]
-                if let Some(notification) = self.notification_opt.take() {
-                    return iced::Task::future(close_notification(notification)).discard();
-                }
-                Task::none()
-            }
+            Mode::Desktop => Task::none(),
         }
     }
 
@@ -8435,8 +8429,10 @@ impl Application for App {
             } else {
                 // While the window is closed, the in-progress notification is shown once, and the
                 // app is told whether it was, so that it can close it before it exits.
+                // The desktop has no window to close and shows no such notification: one that was
+                // still being shown when its last operation ended would never be closed.
                 #[cfg(feature = "notify")]
-                {
+                if matches!(self.mode, Mode::App) {
                     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
                     struct NotificationSubscription;
                     subscriptions.push(Subscription::run_with(
@@ -9318,6 +9314,45 @@ mod tests {
         app.core
             .set_main_window_id(Some(cosmic::iced::window::Id::NONE));
         assert!(cosmic::iced::runtime::task::into_stream(app.update_notification()).is_none());
+        Ok(())
+    }
+
+    // The desktop shows no in-progress notification for its operations, since none could be closed
+    // when it arrives after the last operation has ended; the app with its window closed shows one.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn the_desktop_shows_no_in_progress_notification() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.mode = super::Mode::Desktop;
+        // How the desktop applet's core is left with no main window.
+        app.core
+            .set_main_window_id(Some(cosmic::iced::window::Id::NONE));
+        let desktop_idle = subscription_count(&app);
+        app.pending_operations.insert(
+            1,
+            (
+                delete_of(&["/d/a"]),
+                crate::operation::Controller::default(),
+            ),
+        );
+        let desktop = subscription_count(&app);
+
+        app.mode = super::Mode::App;
+        app.core.set_main_window_id(None);
+        let closed_app = subscription_count(&app);
+        app.pending_operations.clear();
+        let closed_app_idle = subscription_count(&app);
+
+        assert_eq!(
+            desktop, desktop_idle,
+            "the desktop subscribes to a notification"
+        );
+        assert_eq!(
+            closed_app,
+            closed_app_idle + 1,
+            "the app with its window closed shows none"
+        );
         Ok(())
     }
 
