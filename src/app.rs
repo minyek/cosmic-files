@@ -164,6 +164,16 @@ async fn notify_failure(summary: String, body: String) {
     }
 }
 
+/// `relative` below `base`, which is `base` itself when it is empty (an exact path, with no
+/// trailing separator).
+fn join_relative(base: &Path, relative: &Path) -> PathBuf {
+    if relative.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(relative)
+    }
+}
+
 /// Ends the process once the app may exit. Under test it panics instead, so that a test can tell
 /// that the app exited, and an exit that a test does not expect fails it instead of ending the
 /// whole test run with success.
@@ -6475,7 +6485,7 @@ impl App {
                                 && let Ok(relative) = path.strip_prefix(from)
                             {
                                 favorites_changed = true;
-                                return Favorite::from_path(to.join(relative));
+                                return Favorite::from_path(join_relative(to, relative));
                             }
                         }
                     }
@@ -6487,7 +6497,7 @@ impl App {
                             {
                                 favorites_changed = true;
                                 return Favorite::Named {
-                                    path: to.join(relative),
+                                    path: join_relative(to, relative),
                                     name: name.clone(),
                                 };
                             }
@@ -11764,6 +11774,51 @@ mod tests {
             app.failed_operations.get(&id),
             Some((_, _, err)) if matches!(err.kind, OperationErrorType::Skipped { .. })
         ));
+        Ok(())
+    }
+
+    // A favorite of a file or folder that is itself moved or renamed is saved at the new path
+    // exactly, with no trailing separator, as one of something inside it is.
+    #[tokio::test]
+    async fn a_favorite_of_a_moved_item_has_no_trailing_separator() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.config.favorites = vec![
+            crate::config::Favorite::Path(PathBuf::from("/src/notes.txt")),
+            crate::config::Favorite::Named {
+                path: PathBuf::from("/src/album"),
+                name: "Album".to_string(),
+            },
+            crate::config::Favorite::Path(PathBuf::from("/src/album/2024")),
+        ];
+
+        app.update_favorites(&[
+            ("/src/notes.txt", "/dst/notes.txt"),
+            ("/src/album", "/dst/album"),
+        ]);
+
+        assert_eq!(
+            app.config.favorites,
+            [
+                crate::config::Favorite::Path(PathBuf::from("/dst/notes.txt")),
+                crate::config::Favorite::Named {
+                    path: PathBuf::from("/dst/album"),
+                    name: "Album".to_string(),
+                },
+                crate::config::Favorite::Path(PathBuf::from("/dst/album/2024")),
+            ]
+        );
+        for favorite in &app.config.favorites {
+            let path = match favorite {
+                crate::config::Favorite::Path(path)
+                | crate::config::Favorite::Named { path, .. } => path,
+                _ => continue,
+            };
+            assert!(
+                !path.as_os_str().to_string_lossy().ends_with('/'),
+                "{path:?}"
+            );
+        }
         Ok(())
     }
 

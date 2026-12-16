@@ -571,6 +571,26 @@ fn mount_id(_path: &Path) -> Option<u64> {
     None
 }
 
+/// What a hard link between two devices fails with.
+#[cfg(unix)]
+const EXDEV: i32 = libc::EXDEV;
+/// What a hard link between two devices fails with.
+// https://docs.rs/windows-sys/latest/windows_sys/Win32/Foundation/constant.ERROR_NOT_SAME_DEVICE.html
+#[cfg(windows)]
+const EXDEV: i32 = 17;
+
+/// Whether a failed hard link means that none can be made between these two places, as across
+/// devices or on a filesystem without hard links (some FUSE mounts answer EPERM), so that the
+/// item is copied instead.
+fn link_unavailable(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    const UNAVAILABLE: &[i32] = &[EXDEV];
+    #[cfg(unix)]
+    const UNAVAILABLE: &[i32] = &[EXDEV, libc::EPERM, libc::EOPNOTSUPP, libc::ENOSYS];
+    err.raw_os_error()
+        .is_some_and(|code| UNAVAILABLE.contains(&code))
+}
+
 /// Whether `path` holds what a copy offers to replace: a file, or a symlink, which `is_file`
 /// does not report when it dangles or points at a folder.
 fn is_conflict(path: &Path) -> bool {
@@ -656,19 +676,14 @@ impl Op {
                 match compio::fs::hard_link(&self.from, &self.to).await {
                     Ok(()) => {}
                     Err(err) => {
-                        // https://docs.rs/windows-sys/latest/windows_sys/Win32/Foundation/constant.ERROR_NOT_SAME_DEVICE.html
-                        #[cfg(windows)]
-                        const EXDEV: i32 = 17;
-                        #[cfg(unix)]
-                        const EXDEV: i32 = libc::EXDEV as _;
-
-                        if err.raw_os_error() == Some(EXDEV) {
-                            if cross_device_copy {
-                                // Do not clean up if cross_device_copy is set
+                        if link_unavailable(&err) {
+                            // A drag keeps the source that it copies onto another device; one
+                            // that copies on its own device, which makes no hard links, moves.
+                            if cross_device_copy && err.raw_os_error() == Some(EXDEV) {
                                 self.skipped.cleanup.set(true);
                             }
 
-                            // Try standard copy if hard link fails with cross device error
+                            // Try standard copy if a hard link cannot be made here
                             return self.run_inner_copy(ctx, progress).await;
                         }
                         return Err(err).context("failed to link")?;
@@ -1132,6 +1147,26 @@ mod tests {
         Context as CopyContext, Controller, GioCopyError, Op, OpKind, Progress, Skip, copy_outcome,
         run_pausable,
     };
+
+    // A failed hard link means the item is copied when no link can be made there (across
+    // devices, or on a filesystem without hard links), and never for another failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cannot_be_made_on_a_filesystem_falls_back_to_a_copy() {
+        for code in [libc::EXDEV, libc::EPERM, libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert!(
+                super::link_unavailable(&std::io::Error::from_raw_os_error(code)),
+                "errno {code}"
+            );
+        }
+        for code in [libc::EEXIST, libc::ENOENT, libc::EACCES, libc::ENOSPC] {
+            assert!(
+                !super::link_unavailable(&std::io::Error::from_raw_os_error(code)),
+                "errno {code}"
+            );
+        }
+        assert!(!super::link_unavailable(&std::io::Error::other("no code")));
+    }
 
     // The thread running a gio copy's glib loop returns when the copy future panics.
     #[test]

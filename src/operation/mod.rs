@@ -3313,6 +3313,70 @@ mod tests {
         )
     }
 
+    // A move item by item copies a file that no hard link can bring to its destination, and
+    // removes its source, also for a drag: only a link refused across devices keeps a dragged
+    // source, as a drag onto another device copies. A link refused for another reason fails the
+    // item, and nothing is copied.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_move_where_no_hard_link_can_be_made_copies_the_file() -> io::Result<()> {
+        if let Some(dir) = super::test_faults::child_directory() {
+            let errno = super::test_faults::assert_link_fault(&dir).await;
+            for cross_device_copy in [false, true] {
+                let from = dir.join(format!("{cross_device_copy}.txt"));
+                let to = dir.join(format!("dst/{cross_device_copy}.txt"));
+                let mut ctx = super::Context::new(Controller::default());
+                let result = ctx
+                    .recursive_copy_or_move(
+                        [(from.clone(), to.clone())],
+                        super::Method::Move { cross_device_copy },
+                    )
+                    .await;
+                if errno == libc::EACCES {
+                    assert!(
+                        result.is_err(),
+                        "a link refused for another reason fails the item"
+                    );
+                    assert!(from.exists() && !to.exists(), "drag: {cross_device_copy}");
+                    continue;
+                }
+                result.expect("the move copies the file that it cannot link");
+                assert!(ctx.into_outcome().1.is_empty(), "the move skipped an item");
+                assert_eq!(fs::read(&to)?, b"data");
+                let kept = cross_device_copy && errno == libc::EXDEV;
+                assert_eq!(
+                    from.exists(),
+                    kept,
+                    "errno {errno}, drag: {cross_device_copy}"
+                );
+            }
+            return Ok(());
+        }
+
+        for errno in [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::EACCES,
+        ] {
+            let root = empty_fs()?;
+            fs::create_dir(root.path().join("dst"))?;
+            for cross_device_copy in [false, true] {
+                fs::write(
+                    root.path().join(format!("{cross_device_copy}.txt")),
+                    b"data",
+                )?;
+            }
+            super::test_faults::run_child(
+                "a_move_where_no_hard_link_can_be_made_copies_the_file",
+                root.path(),
+                super::test_faults::Fault::LinkError(errno),
+            )?;
+        }
+        Ok(())
+    }
+
     // On a filesystem that cannot refuse to replace, the rename of a move still renames the item
     // whole when its name is free.
     #[cfg(target_os = "linux")]
