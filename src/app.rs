@@ -769,6 +769,9 @@ pub enum Message {
     DesktopDialogs(bool),
     DialogCancel,
     DialogComplete,
+    /// A message of the dialog with this serial number, which the app ignores once that dialog has
+    /// closed.
+    ForDialog(u64, Box<Message>),
     Eject,
     FileDialogMessage(DialogMessage),
     DialogPush(DialogPage, Option<widget::Id>),
@@ -1138,8 +1141,11 @@ impl DialogPage {
     }
 }
 
+/// The queued dialogs, each with a serial number that its view stamps its messages with, so that
+/// an answer from a dialog that has closed is told from one from the dialog now in front.
 pub struct DialogPages {
-    pages: VecDeque<DialogPage>,
+    pages: VecDeque<(u64, DialogPage)>,
+    last_serial: u64,
 }
 
 impl Default for DialogPages {
@@ -1152,15 +1158,26 @@ impl DialogPages {
     pub const fn new() -> Self {
         Self {
             pages: VecDeque::new(),
+            last_serial: 0,
         }
     }
 
     pub fn front(&self) -> Option<&DialogPage> {
-        self.pages.front()
+        self.pages.front().map(|(_, page)| page)
     }
 
     pub fn front_mut(&mut self) -> Option<&mut DialogPage> {
-        self.pages.front_mut()
+        self.pages.front_mut().map(|(_, page)| page)
+    }
+
+    /// The serial number of the dialog in front.
+    pub fn front_serial(&self) -> Option<u64> {
+        self.pages.front().map(|(serial, _)| *serial)
+    }
+
+    fn next_serial(&mut self) -> u64 {
+        self.last_serial += 1;
+        self.last_serial
     }
 
     pub fn push_back(&mut self, page: DialogPage) -> Task<Message> {
@@ -1169,7 +1186,8 @@ impl DialogPages {
         } else {
             Task::none()
         };
-        self.pages.push_back(page);
+        let serial = self.next_serial();
+        self.pages.push_back((serial, page));
         task
     }
 
@@ -1179,13 +1197,14 @@ impl DialogPages {
         } else {
             Task::none()
         };
-        self.pages.push_front(page);
+        let serial = self.next_serial();
+        self.pages.push_front((serial, page));
         task
     }
 
     #[must_use]
     pub fn pop_front(&mut self) -> Option<(DialogPage, Task<Message>)> {
-        let page = self.pages.pop_front()?;
+        let (_, page) = self.pages.pop_front()?;
         let task = if self.pages.is_empty() {
             Task::done(cosmic::Action::App(Message::DesktopDialogs(false)))
         } else {
@@ -1198,7 +1217,7 @@ impl DialogPages {
     /// just closed can still send one, which must not replace the dialog behind it. Whether it did.
     pub fn update_front(&mut self, page: DialogPage) -> bool {
         match self.pages.front_mut() {
-            Some(front) if front.is_updated_by(&page) => {
+            Some((_, front)) if front.is_updated_by(&page) => {
                 *front = page;
                 true
             }
@@ -1215,10 +1234,10 @@ impl DialogPages {
     ) -> (Vec<T>, Task<Message>) {
         let had_pages = !self.pages.is_empty();
         let mut taken = Vec::new();
-        for page in std::mem::take(&mut self.pages) {
+        for (serial, page) in std::mem::take(&mut self.pages) {
             match take(page) {
                 Ok(value) => taken.push(value),
-                Err(page) => self.pages.push_back(page),
+                Err(page) => self.pages.push_back((serial, page)),
             }
         }
         let task = if had_pages && self.pages.is_empty() {
@@ -2481,6 +2500,12 @@ impl App {
                         .map(|(id, _)| window::close(*id));
                     return Task::batch(tasks);
                 }
+            }
+            Message::ForDialog(serial, message) => {
+                if self.dialog_pages.front_serial() == Some(serial) {
+                    return self.update(*message);
+                }
+                log::debug!("ignored a message of dialog {serial}, which has closed");
             }
             Message::DialogCancel => {
                 if let Some((_, task)) = self.dialog_pages.pop_front() {
@@ -5887,7 +5912,7 @@ impl App {
     fn notify_queued_failures(&mut self) -> Vec<Task<Message>> {
         let mut failed = Vec::new();
         let mut password = false;
-        for page in &self.dialog_pages.pages {
+        for (_, page) in &self.dialog_pages.pages {
             match page {
                 DialogPage::FailedOperations(ids) => failed.extend(ids.iter().copied()),
                 DialogPage::ExtractPassword { .. } => password = true,
@@ -7790,7 +7815,11 @@ impl Application for App {
                     widget::button::standard(fl!("keep")).on_press(Message::DialogCancel),
                 ),
         };
-        Some(dialog.into())
+        // What the dialog sends is stamped with its serial number: a click or a key that reaches
+        // the app after the dialog has closed must not answer the dialog behind it.
+        let serial = self.dialog_pages.front_serial()?;
+        let dialog: Element<'_, Message> = dialog.into();
+        Some(dialog.map(move |message| Message::ForDialog(serial, Box::new(message))))
     }
 
     fn footer(&self) -> Option<Element<'_, Message>> {
@@ -10614,6 +10643,135 @@ mod tests {
         let _ = app.update(super::Message::DialogCancel);
 
         assert_eq!(undo_toasts(&app), 0);
+        Ok(())
+    }
+
+    // An answer that a dialog sends after it has closed (a second Enter in the same batch of
+    // events) does not answer the dialog behind it.
+    #[tokio::test]
+    async fn an_answer_from_a_closed_dialog_leaves_the_dialog_behind() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        open_empty_trash_dialog(&mut app);
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::PermanentlyDelete {
+                paths: vec![PathBuf::from("/d/a")].into(),
+            },
+            None,
+        ));
+        let closing = app.dialog_pages.front_serial().unwrap();
+        let answer = |serial, message| super::Message::ForDialog(serial, Box::new(message));
+
+        let _ = app.update(answer(closing, super::Message::DialogCancel));
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(super::DialogPage::PermanentlyDelete { .. })
+        ));
+        let _ = app.update(answer(closing, super::Message::DialogCancel));
+        let _ = app.update(answer(closing, super::Message::DialogComplete));
+
+        assert!(
+            matches!(
+                app.dialog_pages.front(),
+                Some(super::DialogPage::PermanentlyDelete { .. })
+            ),
+            "a stale answer closed the dialog behind"
+        );
+        let front = app.dialog_pages.front_serial().unwrap();
+        let _ = app.update(answer(front, super::Message::DialogCancel));
+        assert!(app.dialog_pages.front().is_none());
+        Ok(())
+    }
+
+    // A question is answered only by its own dialog: a stale answer neither sends on its channel
+    // nor closes it.
+    #[tokio::test]
+    async fn a_stale_answer_does_not_answer_the_question_behind() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"a")?;
+        let mut app = test_app(&dir);
+        open_empty_trash_dialog(&mut app);
+        let closing = app.dialog_pages.front_serial().unwrap();
+        let item = || {
+            Box::new(
+                crate::item::item_from_path(file.as_path(), crate::config::IconSizes::default())
+                    .unwrap(),
+            )
+        };
+        let (tx, mut answers) = tokio::sync::mpsc::channel(1);
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::Replace {
+                from: item(),
+                to: item(),
+                multiple: false,
+                keep_both: false,
+                apply_to_all: false,
+                conflict_count: 1,
+                tx,
+            },
+            None,
+        ));
+        let answer = |serial, message| super::Message::ForDialog(serial, Box::new(message));
+        let _ = app.update(answer(closing, super::Message::DialogCancel));
+
+        run_to_end(app.update(answer(
+            closing,
+            super::Message::ReplaceResult(crate::operation::ReplaceResult::Cancel),
+        )))
+        .await;
+        assert!(answers.try_recv().is_err(), "a stale answer was sent");
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(super::DialogPage::Replace { .. })
+        ));
+
+        let front = app.dialog_pages.front_serial().unwrap();
+        run_to_end(app.update(answer(
+            front,
+            super::Message::ReplaceResult(crate::operation::ReplaceResult::Cancel),
+        )))
+        .await;
+        assert!(
+            matches!(answers.try_recv(), Ok(crate::operation::ReplaceResult::Cancel)),
+            "its own answer was not sent"
+        );
+        assert!(
+            app.dialog_pages.front().is_none(),
+            "its own answer did not close it"
+        );
+        Ok(())
+    }
+
+    // An update keeps the dialog's serial number, so what its view sends after the update in the
+    // same batch of events (a typed name, then Enter) still reaches that dialog.
+    #[tokio::test]
+    async fn a_dialog_still_takes_its_answer_after_its_own_update() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let new_item = |name: &str| super::DialogPage::NewItem {
+            parent: dir.path().to_path_buf(),
+            name: name.to_string(),
+            dir: false,
+        };
+        let _ = app.update(super::Message::DialogPush(new_item(""), None));
+        let serial = app.dialog_pages.front_serial().unwrap();
+        let answer = |message| super::Message::ForDialog(serial, Box::new(message));
+
+        let _ = app.update(answer(super::Message::DialogUpdate(new_item("a"))));
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(super::DialogPage::NewItem { name, .. }) if name == "a"
+        ));
+        let _ = app.update(answer(super::Message::DialogCancel));
+
+        assert!(
+            app.dialog_pages.front().is_none(),
+            "an answer after the dialog's own update was ignored"
+        );
         Ok(())
     }
 
