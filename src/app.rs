@@ -175,17 +175,26 @@ fn exit_process() -> ! {
 
 /// The retry an ExtractPassword dialog resolves to, or `None` when the failed operation
 /// cannot be retried: evicted from the capped history, or not an extract.
-fn retry_extract_with_password<C, E>(
-    failed_operations: &BTreeMap<u64, (Operation, C, E)>,
+fn retry_extract_with_password<C>(
+    failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
     id: u64,
     password: String,
 ) -> Option<Operation> {
-    let (Operation::Extract { to, paths, .. }, _, _) = failed_operations.get(&id)? else {
+    let (Operation::Extract { to, paths, .. }, _, err) = failed_operations.get(&id)? else {
         return None;
+    };
+    // The extract ran its archives in order and stopped at the one that needs the password, so the
+    // ones before it were extracted or skipped; those skips are retried from the failed
+    // operations' list instead. Without that archive among the paths, every archive is retried.
+    let from = match &err.kind {
+        OperationErrorType::PasswordRequired { archive, .. } => {
+            paths.iter().position(|path| path == archive).unwrap_or(0)
+        }
+        _ => 0,
     };
     Some(Operation::Extract {
         to: to.clone(),
-        paths: paths.clone(),
+        paths: paths[from..].into(),
         password: Some(password),
     })
 }
@@ -214,8 +223,11 @@ fn failed_operations_text<C, E: fmt::Display>(
 fn skipped_items(err: &OperationError) -> Option<&[ItemFailure]> {
     match &err.kind {
         OperationErrorType::Skipped { failures, .. } => Some(failures),
+        OperationErrorType::PasswordRequired { skipped, .. } if !skipped.is_empty() => {
+            Some(skipped)
+        }
         OperationErrorType::Generic(_)
-        | OperationErrorType::PasswordRequired
+        | OperationErrorType::PasswordRequired { .. }
         | OperationErrorType::Cancelled { .. } => None,
     }
 }
@@ -251,8 +263,9 @@ fn failed_operations_all_skipped<C>(
 }
 
 /// The operations that run again what the listed failed operations did not finish: an operation
-/// that failed outright runs as it was, one that skipped items runs those items again, and one
-/// that was cancelled, needs a password or has left the history adds none.
+/// that failed outright runs as it was, one that skipped items runs those items again, also the
+/// items an extract skipped before it stopped for a password, and one that was cancelled or has
+/// left the history adds none.
 pub(crate) fn retry_failed<C>(
     failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
     ids: &[u64],
@@ -264,9 +277,10 @@ pub(crate) fn retry_failed<C>(
             OperationErrorType::Skipped { failures, .. } => {
                 item_error::retry_operations(operation, failures)
             }
-            OperationErrorType::PasswordRequired | OperationErrorType::Cancelled { .. } => {
-                Vec::new()
+            OperationErrorType::PasswordRequired { skipped, .. } => {
+                item_error::retry_operations(operation, skipped)
             }
+            OperationErrorType::Cancelled { .. } => Vec::new(),
         })
         .collect()
 }
@@ -2065,7 +2079,11 @@ impl App {
                             failed.push(id);
                             tasks.push(self.rescan_operation_selection(selection.clone()));
                         }
-                        OperationErrorType::PasswordRequired => {
+                        OperationErrorType::PasswordRequired { skipped, .. } => {
+                            // What the archives before it skipped is listed as any skip is.
+                            if !skipped.is_empty() {
+                                failed.push(id);
+                            }
                             tasks.extend(self.notify_while_closed(
                                 fl!("extract-password-required"),
                                 fl!("notification-password-required"),
@@ -8645,7 +8663,7 @@ mod tests {
 
     #[test]
     fn retrying_an_evicted_operation_skips_instead_of_panicking() {
-        let failed: BTreeMap<u64, (Operation, (), ())> = BTreeMap::new();
+        let failed: BTreeMap<u64, (Operation, (), OperationError)> = BTreeMap::new();
 
         assert!(retry_extract_with_password(&failed, 7, "pw".to_string()).is_none());
     }
@@ -8660,7 +8678,7 @@ mod tests {
                     paths: Box::from([]),
                 },
                 (),
-                (),
+                OperationError::from_msg("failed"),
             ),
         );
 
@@ -8679,7 +8697,7 @@ mod tests {
                     password: None,
                 },
                 (),
-                (),
+                password_stop("archive.zip", &[]),
             ),
         );
 
@@ -8689,6 +8707,130 @@ mod tests {
             retry,
             Some(Operation::Extract { password: Some(password), .. }) if password == "pw"
         ));
+    }
+
+    fn password_stop(archive: &str, skipped: &[&str]) -> OperationError {
+        OperationError {
+            kind: OperationErrorType::PasswordRequired {
+                archive: PathBuf::from(archive),
+                skipped: skipped
+                    .iter()
+                    .map(|path| {
+                        ItemFailure::new(Path::new(path), Path::new("/out"), "unreadable".into())
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    fn extract_of(names: &[&str]) -> Operation {
+        Operation::Extract {
+            paths: names.iter().map(PathBuf::from).collect(),
+            to: PathBuf::from("/out"),
+            password: None,
+        }
+    }
+
+    // The retry extracts the archive that needs the password and those after it, never one before
+    // it again; with the archive missing from the paths, all of them.
+    #[test]
+    fn a_password_retry_extracts_the_archive_that_asked_and_those_after_it() {
+        let paths_of = |operation: Option<Operation>| match operation {
+            Some(Operation::Extract { paths, .. }) => paths.into_vec(),
+            other => panic!("expected an extract, got {other:?}"),
+        };
+        let mut failed = BTreeMap::new();
+        failed.insert(
+            1,
+            (
+                extract_of(&["/a.zip", "/b.zip", "/c.zip"]),
+                (),
+                password_stop("/b.zip", &[]),
+            ),
+        );
+        failed.insert(
+            2,
+            (
+                extract_of(&["/a.zip", "/b.zip"]),
+                (),
+                password_stop("/x.zip", &[]),
+            ),
+        );
+
+        assert_eq!(
+            paths_of(retry_extract_with_password(&failed, 1, "pw".into())),
+            [PathBuf::from("/b.zip"), PathBuf::from("/c.zip")]
+        );
+        assert_eq!(
+            paths_of(retry_extract_with_password(&failed, 2, "pw".into())),
+            [PathBuf::from("/a.zip"), PathBuf::from("/b.zip")]
+        );
+    }
+
+    // What an extract skipped before its password stop is listed and retried as any skip is, and
+    // is not what the password retry extracts.
+    #[test]
+    fn the_skips_before_a_password_stop_are_listed_and_retried_apart() {
+        let mut failed = BTreeMap::new();
+        failed.insert(
+            1,
+            (
+                extract_of(&["/a.zip", "/b.zip"]),
+                (),
+                password_stop("/b.zip", &["/a.zip"]),
+            ),
+        );
+        failed.insert(
+            2,
+            (extract_of(&["/c.zip"]), (), password_stop("/c.zip", &[])),
+        );
+
+        assert!(
+            super::skipped_items(&failed[&1].2).is_some_and(|items| items.len() == 1),
+            "the skipped archive is listed"
+        );
+        assert!(super::skipped_items(&failed[&2].2).is_none());
+        let retried = retry_failed(&failed, &[1, 2]);
+        assert!(
+            matches!(retried.as_slice(), [Operation::Extract { paths, .. }]
+                if paths.as_ref() == [PathBuf::from("/a.zip")]),
+            "{retried:?}"
+        );
+    }
+
+    // An extract that stopped for a password after skipping archives asks for the password and
+    // then lists what it skipped, with each skipped item's error.
+    #[tokio::test]
+    async fn a_password_stop_lists_the_archives_skipped_before_it() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.pending_operations.insert(
+            7,
+            (extract_of(&["/a.zip", "/b.zip"]), Controller::default()),
+        );
+
+        let _ = app.update(super::Message::PendingError(
+            7,
+            password_stop("/b.zip", &["/a.zip"]),
+        ));
+
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(super::DialogPage::ExtractPassword { id: 7, .. })
+        ));
+        let _ = app.update(super::Message::DialogCancel);
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(super::DialogPage::FailedOperations(ids)) if ids == &[7]
+        ));
+        assert!(
+            failed_operation_text(&app.failed_operations, 7)
+                .is_some_and(|text| text.contains("/a.zip: unreadable")),
+            "{:?}",
+            failed_operation_text(&app.failed_operations, 7)
+        );
+        Ok(())
     }
 
     fn archive_paths(names: &[&str]) -> (Vec<PathBuf>, Vec<Mime>) {
@@ -9502,9 +9644,7 @@ mod tests {
 
         let _ = app.update(super::Message::PendingError(
             7,
-            OperationError {
-                kind: OperationErrorType::PasswordRequired,
-            },
+            password_stop("/a.zip", &[]),
         ));
 
         assert_eq!(app.failure_notices_pending, 1);
@@ -9775,16 +9915,7 @@ mod tests {
                     skipped(&[("/src/b.txt", "/dst/b.txt")]),
                 ),
             ),
-            (
-                3,
-                (
-                    delete.clone(),
-                    (),
-                    OperationError {
-                        kind: OperationErrorType::PasswordRequired,
-                    },
-                ),
-            ),
+            (3, (delete.clone(), (), password_stop("/a.zip", &[]))),
             (
                 4,
                 (

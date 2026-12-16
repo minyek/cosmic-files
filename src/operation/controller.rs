@@ -153,6 +153,27 @@ impl Controller {
         self.transition(ControllerState::Running, ControllerState::Failed)
     }
 
+    /// Fails the operation from any state but Cancelled in one step, so a cancel is never turned
+    /// into a failure; a pause is replaced, since an operation that ends is no longer paused.
+    pub fn fail_unless_cancelled(&self) {
+        let (cancelled, failed): (u16, u16) = (
+            ControllerState::Cancelled.into(),
+            ControllerState::Failed.into(),
+        );
+        let changed = self
+            .inner
+            .state
+            .try_update(
+                atomic::Ordering::Relaxed,
+                atomic::Ordering::Relaxed,
+                |state| (state != cancelled).then_some(failed),
+            )
+            .is_ok();
+        if changed {
+            self.inner.notify.notify_waiters();
+        }
+    }
+
     /// Moves the state from `from` to `to`, waking waiters, only if it is still `from`, and
     /// returns whether it did.
     fn transition(&self, from: ControllerState, to: ControllerState) -> bool {
@@ -236,6 +257,40 @@ mod tests {
         controller.cancel();
         controller.pause();
         assert_eq!(controller.state(), ControllerState::Cancelled);
+    }
+
+    // Failing an ending operation never turns a cancel into a failure, and fails a running or
+    // paused one.
+    #[test]
+    fn fail_unless_cancelled_fails_all_but_a_cancel() {
+        for (from, to) in [
+            (ControllerState::Running, ControllerState::Failed),
+            (ControllerState::Paused, ControllerState::Failed),
+            (ControllerState::Failed, ControllerState::Failed),
+            (ControllerState::Cancelled, ControllerState::Cancelled),
+        ] {
+            let controller = Controller::default();
+            controller.set_state(from);
+            controller.fail_unless_cancelled();
+            assert_eq!(controller.state(), to, "from {from:?}");
+        }
+    }
+
+    // An operation that ends failed while paused wakes what waits for its resume, which then sees
+    // the failure instead of waiting for ever.
+    #[test]
+    fn failing_a_paused_operation_ends_a_wait_for_resume() {
+        let controller = Controller::default();
+        controller.pause();
+        let mut wait = pin!(controller.check());
+        assert!(poll_once(wait.as_mut()).is_pending());
+
+        controller.fail_unless_cancelled();
+
+        assert_eq!(
+            poll_once(wait.as_mut()),
+            Poll::Ready(Err(ControllerState::Failed))
+        );
     }
 
     #[test]

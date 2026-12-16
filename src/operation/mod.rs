@@ -922,14 +922,11 @@ fn remove_path(path: PathBuf) -> io::Result<()> {
     }
 }
 
-/// An error of an archive step as the error of its item: a failure the user can skip, which no
-/// longer fails the operation, unless it is a cancel or a missing password, which end it.
+/// An error of an archive step as the error of its item: a failure the user can skip, which leaves
+/// the operation's state as it was, unless it is a cancel or a missing password, which end it.
 fn item_failure(err: OperationError, controller: &Controller) -> StepError {
     match err.kind {
         OperationErrorType::Generic(message) if !controller.is_cancelled() => {
-            if controller.is_failed() {
-                controller.set_state(ControllerState::Running);
-            }
             StepError::Failed(message)
         }
         kind => StepError::Stop(OperationError { kind }),
@@ -963,9 +960,11 @@ fn extract_archive(
     policy: &ErrorPolicy,
     msg_tx: &Arc<TokioMutex<Sender<Message>>>,
 ) -> Result<(), StepError> {
-    let Some(file_name) = path.file_name().and_then(|f| f.to_str()) else {
+    // A name that is not valid UTF-8 is only the label of the folder, so its lossy form names it.
+    let Some(file_name) = path.file_name().map(|f| f.to_string_lossy()) else {
         return Ok(());
     };
+    let file_name = file_name.as_ref();
     // Without its extension `.zip` is empty, `..zip` is `.` and `...zip` is `..`: `to` itself or
     // the folder above rather than a new one, so such an archive's folder is named after its
     // whole name.
@@ -1522,7 +1521,11 @@ pub enum Operation {
 #[derive(Clone, Debug)]
 pub enum OperationErrorType {
     Generic(String),
-    PasswordRequired,
+    /// An extract stopped at `archive`, which needs its password, after skipping `skipped`.
+    PasswordRequired {
+        archive: PathBuf,
+        skipped: Vec<item_error::ItemFailure>,
+    },
     /// An operation left these items behind and finished the rest, selecting what it did.
     Skipped {
         failures: Vec<item_error::ItemFailure>,
@@ -1541,7 +1544,7 @@ pub struct OperationError {
 impl OperationError {
     pub fn from_state(state: ControllerState, controller: &Controller) -> Self {
         let message = if state == ControllerState::Failed {
-            controller.set_state(ControllerState::Failed);
+            controller.fail_unless_cancelled();
             fl!("failed")
         } else {
             controller.cancel();
@@ -1555,9 +1558,7 @@ impl OperationError {
 
     pub fn from_err<T: ToString>(err: T, controller: &Controller) -> Self {
         // An error that a cancel caused, such as a read the cancel stopped, leaves it cancelled.
-        if !controller.is_cancelled() {
-            controller.set_state(ControllerState::Failed);
-        }
+        controller.fail_unless_cancelled();
 
         Self {
             kind: OperationErrorType::Generic(err.to_string()),
@@ -1565,7 +1566,7 @@ impl OperationError {
     }
 
     pub fn from_kind(kind: OperationErrorType, controller: &Controller) -> Self {
-        controller.set_state(ControllerState::Failed);
+        controller.fail_unless_cancelled();
         Self { kind }
     }
 
@@ -1582,7 +1583,16 @@ impl std::fmt::Display for OperationError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
             OperationErrorType::Generic(s) => s.fmt(f),
-            OperationErrorType::PasswordRequired => f.write_str("Password required"),
+            OperationErrorType::PasswordRequired { skipped, .. } => {
+                f.write_str("Password required")?;
+                if !skipped.is_empty() {
+                    write!(f, "\n{}", fl!("items-skipped", items = skipped.len()))?;
+                }
+                for failure in skipped {
+                    write!(f, "\n{}: {}", failure.path.display(), failure.message)?;
+                }
+                Ok(())
+            }
             OperationErrorType::Cancelled { .. } => f.write_str(&fl!("cancelled")),
             OperationErrorType::Skipped { failures, .. } => {
                 f.write_str(&fl!("items-skipped", items = failures.len()))?;
@@ -2113,6 +2123,7 @@ impl Operation {
             } => {
                 let policy = ErrorPolicy::default();
                 let entry_policy = policy.clone();
+                let stop_policy = policy.clone();
                 let placed = Arc::new(std::sync::Mutex::new(HashMap::new()));
                 let placing = Arc::clone(&placed);
                 let extract_controller = controller.clone();
@@ -2149,6 +2160,14 @@ impl Operation {
                     },
                 )
                 .await
+                .map_err(|mut err| {
+                    // The stop for a password ends the run before its skip list is taken, so the
+                    // items skipped until then go with it.
+                    if let OperationErrorType::PasswordRequired { skipped, .. } = &mut err.kind {
+                        *skipped = stop_policy.into_skipped();
+                    }
+                    err
+                })
             }
             Self::Move {
                 paths,
@@ -6226,6 +6245,142 @@ mod tests {
         Ok(())
     }
 
+    // An archive step that fails changes nothing of the controller's state, so a pause pressed
+    // while it fails is kept, as is a run.
+    #[test]
+    fn a_failing_archive_step_keeps_a_pause() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let bad = dir.path().join("bad.zip");
+        fs::write(&bad, b"not an archive")?;
+        for state in [
+            super::ControllerState::Paused,
+            super::ControllerState::Running,
+        ] {
+            let controller = Controller::default();
+            controller.set_state(state);
+            let placed = std::sync::Mutex::new(std::collections::HashMap::new());
+            let (tx, _rx) = mpsc::channel(1);
+
+            let result = super::extract_archive(
+                &bad,
+                dir.path(),
+                &None,
+                &controller,
+                &placed,
+                &item_error::ErrorPolicy::default(),
+                &sync::Mutex::new(tx).into(),
+            );
+
+            assert!(matches!(result, Err(super::StepError::Failed(_))));
+            assert_eq!(controller.state(), state);
+        }
+        Ok(())
+    }
+
+    // An error that ends an operation never turns a cancel into a failure, and fails a pause.
+    #[test]
+    fn an_ending_error_keeps_a_cancel_and_fails_a_pause() {
+        let cancelled = Controller::default();
+        cancelled.cancel();
+        let _ = OperationError::from_err("a read the cancel stopped", &cancelled);
+        let _ = OperationError::from_kind(
+            OperationErrorType::PasswordRequired {
+                archive: PathBuf::from("a.zip"),
+                skipped: Vec::new(),
+            },
+            &cancelled,
+        );
+        let _ = OperationError::from_state(super::ControllerState::Failed, &cancelled);
+        assert!(cancelled.is_cancelled(), "{:?}", cancelled.state());
+
+        let paused = Controller::default();
+        paused.set_state(super::ControllerState::Paused);
+        let _ = OperationError::from_err("the operation ended", &paused);
+        assert!(paused.is_failed(), "{:?}", paused.state());
+    }
+
+    // The stop for a password names its archive and carries the archives skipped before it, and
+    // the archives after it are left alone.
+    #[test(compio::test)]
+    async fn a_password_stop_carries_its_archive_and_the_earlier_skips() -> io::Result<()> {
+        let dir = empty_fs()?;
+        let bad = dir.path().join("bad.zip");
+        fs::write(&bad, b"not an archive")?;
+        let locked = dir.path().join("locked.zip");
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&locked)?);
+            let options = zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, "password");
+            archive.start_file("a.txt", options)?;
+            archive.write_all(b"a")?;
+            archive.finish()?;
+        }
+        let after = dir.path().join("after.zip");
+        zip_of(&after, &[("a.txt", "a")])?;
+
+        let (result, asked) = perform_asking_items(
+            Operation::Extract {
+                paths: vec![bad.clone(), locked.clone(), after].into(),
+                to: dir.path().to_path_buf(),
+                password: None,
+            },
+            ErrorResolution::Skip(false),
+        )
+        .await;
+
+        let err = result.expect_err("the extract stops for the password");
+        let OperationErrorType::PasswordRequired { archive, skipped } = &err.kind else {
+            panic!("expected the password stop, got {err:?}");
+        };
+        assert_eq!(archive, &locked);
+        assert_eq!(
+            skipped.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+            [bad.clone()]
+        );
+        assert_eq!(asked, [bad]);
+        assert!(!dir.path().join("after").exists(), "a later archive ran");
+        Ok(())
+    }
+
+    // An archive whose name is not valid UTF-8 is extracted, into a folder named by its lossy
+    // name, whatever its kind.
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn an_archive_with_a_non_utf8_name_is_extracted() -> io::Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        for extension in ["zip", "tar.gz"] {
+            let dir = empty_fs()?;
+            let name = [b"caf\xe9.", extension.as_bytes()].concat();
+            let archive_path = dir.path().join(OsStr::from_bytes(&name));
+            if extension == "zip" {
+                zip_of(&archive_path, &[("a.txt", "a")])?;
+            } else {
+                tar_of(&archive_path, &[("a.txt", "a")])?;
+                gzip_in_place(&archive_path)?;
+            }
+            let (result, asked) = perform_asking_items(
+                Operation::Extract {
+                    paths: Box::new([archive_path]),
+                    to: dir.path().to_path_buf(),
+                    password: None,
+                },
+                ErrorResolution::Skip(false),
+            )
+            .await;
+
+            result.unwrap_or_else(|err| panic!("{extension}: {err:?}"));
+            assert!(asked.is_empty(), "{extension}: {asked:?}");
+            let folder = dir.path().join("caf\u{FFFD}");
+            assert_eq!(
+                fs::read_to_string(folder.join("a.txt"))?,
+                "a",
+                "{extension}"
+            );
+        }
+        Ok(())
+    }
+
     // A password-protected archive ends the extract asking for its password, not as an item
     // error, and leaves no folder.
     #[test(compio::test)]
@@ -6242,7 +6397,7 @@ mod tests {
         }
         let (result, asked) = perform_asking_items(
             Operation::Extract {
-                paths: Box::new([locked]),
+                paths: Box::new([locked.clone()]),
                 to: dir.path().to_path_buf(),
                 password: None,
             },
@@ -6253,7 +6408,8 @@ mod tests {
         assert!(asked.is_empty(), "{asked:?}");
         let err = result.expect_err("an encrypted archive needs its password");
         assert!(
-            matches!(err.kind, OperationErrorType::PasswordRequired),
+            matches!(&err.kind, OperationErrorType::PasswordRequired { archive, skipped }
+                if archive == &locked && skipped.is_empty()),
             "{err:?}"
         );
         assert!(

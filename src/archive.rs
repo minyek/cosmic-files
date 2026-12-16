@@ -88,9 +88,9 @@ pub fn extract(
         "application/zip" => {
             let file = fs::File::open(path)
                 .map(io::BufReader::new)
-                .map_err(|e| OperationError::from_err(e, controller))?;
+                .map_err(|e| OperationError::from_msg(e.to_string()))?;
             let mut archive =
-                zip::ZipArchive::new(file).map_err(|e| OperationError::from_err(e, controller))?;
+                zip::ZipArchive::new(file).map_err(|e| OperationError::from_msg(e.to_string()))?;
             zip_extract(
                 &mut archive,
                 new_dir,
@@ -100,11 +100,15 @@ pub fn extract(
             )
             .map_err(|e| match e {
                 ZipExtractError::Zip(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED))
-                | ZipExtractError::Zip(ZipError::InvalidPassword) => {
-                    OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
-                }
+                | ZipExtractError::Zip(ZipError::InvalidPassword) => OperationError::from_kind(
+                    OperationErrorType::PasswordRequired {
+                        archive: path.to_path_buf(),
+                        skipped: Vec::new(),
+                    },
+                    controller,
+                ),
                 ZipExtractError::Stop(stop) => stop,
-                ZipExtractError::Zip(e) => OperationError::from_err(e, controller),
+                ZipExtractError::Zip(e) => OperationError::from_msg(e.to_string()),
             })
         }
         #[cfg(feature = "bzip2")]
@@ -125,10 +129,9 @@ pub fn extract(
                 true,
             )))
         }),
-        _ => Err(OperationError::from_err(
-            format!("unsupported mime type {mime:?}"),
-            controller,
-        )),
+        _ => Err(OperationError::from_msg(format!(
+            "unsupported mime type {mime:?}"
+        ))),
     }
 }
 
@@ -222,7 +225,7 @@ fn unpack_tar(
     controller: &Controller,
     on_entry_error: OnEntryError,
 ) -> Result<(), OperationError> {
-    let fail = |e: io::Error| OperationError::from_err(e, controller);
+    let fail = |e: io::Error| OperationError::from_msg(e.to_string());
     let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tracked = |reader: Box<dyn Read>| Tracked {
         inner: reader,
