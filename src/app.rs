@@ -2084,10 +2084,7 @@ impl App {
                             if !skipped.is_empty() {
                                 failed.push(id);
                             }
-                            tasks.extend(self.notify_while_closed(
-                                fl!("extract-password-required"),
-                                fl!("notification-password-required"),
-                            ));
+                            tasks.extend(self.notify_password_required());
                             tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                                 id,
                                 password: String::new(),
@@ -2104,9 +2101,7 @@ impl App {
         }
         if !failed.is_empty() {
             // With the window closed no dialog is seen, so a notification says what failed.
-            let summary = failed_operations_title(&self.failed_operations, &failed);
-            let body = failed_operations_text(&self.failed_operations, &failed);
-            tasks.extend(self.notify_while_closed(summary, body));
+            tasks.extend(self.notify_failed_operations(&failed));
             tasks.push(
                 self.dialog_pages
                     .push_back(DialogPage::FailedOperations(failed)),
@@ -2739,6 +2734,45 @@ impl App {
         #[cfg(not(feature = "notify"))]
         let _ = (summary, body);
         None
+    }
+
+    /// Notifications for the failures whose dialogs were left when the window closed, shown or
+    /// queued behind another, which nobody can see now: one for the failed operations they list,
+    /// and one for a missing password.
+    fn notify_queued_failures(&mut self) -> Vec<Task<Message>> {
+        let mut failed = Vec::new();
+        let mut password = false;
+        for page in &self.dialog_pages.pages {
+            match page {
+                DialogPage::FailedOperations(ids) => failed.extend(ids.iter().copied()),
+                DialogPage::ExtractPassword { .. } => password = true,
+                _ => {}
+            }
+        }
+        let mut tasks = Vec::new();
+        if !failed.is_empty() {
+            tasks.extend(self.notify_failed_operations(&failed));
+        }
+        if password {
+            tasks.extend(self.notify_password_required());
+        }
+        tasks
+    }
+
+    /// The notification, while the window is closed, of the failed operations `ids` as their
+    /// dialog lists them.
+    fn notify_failed_operations(&mut self, ids: &[u64]) -> Option<Task<Message>> {
+        let summary = failed_operations_title(&self.failed_operations, ids);
+        let body = failed_operations_text(&self.failed_operations, ids);
+        self.notify_while_closed(summary, body)
+    }
+
+    /// The notification, while the window is closed, that an archive needs a password.
+    fn notify_password_required(&mut self) -> Option<Task<Message>> {
+        self.notify_while_closed(
+            fl!("extract-password-required"),
+            fl!("notification-password-required"),
+        )
     }
 
     /// The task that answers Cancel to the operation that asked `page`, or `page` back when it
@@ -5838,12 +5872,19 @@ impl Application for App {
                     if !self.pending_operations.is_empty() {
                         self.ask_for_notification();
                     }
+                    // An operation paused when the window closes has nobody left to resume it, and
+                    // would keep the app open for ever, so it runs on as the others do.
+                    for (_, controller) in self.pending_operations.values() {
+                        controller.unpause();
+                    }
                     // A question still waiting closes with the window, which nobody can answer.
                     let (answers, hide) = self.dialog_pages.take_with(Self::cancel_question);
+                    let queued_failures = self.notify_queued_failures();
                     return Task::batch([
                         window::close(window_id),
                         hide,
                         self.cancel_unseen(answers),
+                        Task::batch(queued_failures),
                         Task::future(async move { cosmic::action::app(Message::MaybeExit) }),
                     ]);
                 }
@@ -9617,6 +9658,98 @@ mod tests {
         assert_eq!(
             app.failure_notices_pending, 1,
             "not one notice says why they ended"
+        );
+        Ok(())
+    }
+
+    // An operation paused when the window closes is resumed, so that it ends and the app exits,
+    // and one the user cancelled stays cancelled.
+    #[tokio::test]
+    async fn an_operation_paused_when_the_window_closes_is_resumed() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let paused = Controller::default();
+        paused.set_state(crate::operation::ControllerState::Paused);
+        app.pending_operations
+            .insert(3, (delete_of(&["/a"]), paused.clone()));
+        let cancelled = Controller::default();
+        cancelled.cancel();
+        app.pending_operations
+            .insert(4, (delete_of(&["/b"]), cancelled.clone()));
+
+        run_to_end(app.update(super::Message::WindowClose)).await;
+
+        assert_eq!(
+            paused.state(),
+            crate::operation::ControllerState::Running,
+            "the paused operation was left paused"
+        );
+        assert_eq!(
+            cancelled.state(),
+            crate::operation::ControllerState::Cancelled,
+            "the cancelled operation was restarted"
+        );
+        app.pending_operations.clear();
+        Ok(())
+    }
+
+    // The failures whose dialogs were queued behind another when the window closed are notified,
+    // once for the failed operations however many dialogs list them, and once for a missing
+    // password, since nobody sees them.
+    #[cfg(feature = "notify")]
+    #[tokio::test]
+    async fn failure_dialogs_queued_when_the_window_closes_are_notified() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let _ = app.update(super::Message::DialogPush(
+            super::DialogPage::EmptyTrash,
+            None,
+        ));
+        skip_in_delete(&mut app, 1, "/kept", "/skipped");
+        skip_in_delete(&mut app, 2, "/kept2", "/skipped2");
+        app.pending_operations.insert(
+            7,
+            (
+                Operation::Extract {
+                    paths: Box::new([PathBuf::from("/a.zip")]),
+                    to: PathBuf::from("/"),
+                    password: None,
+                },
+                Controller::default(),
+            ),
+        );
+        let _ = app.update(super::Message::PendingError(
+            7,
+            password_stop("/a.zip", &[]),
+        ));
+        assert_eq!(app.failure_notices_pending, 0, "the window is open");
+
+        // Each notice is a task that reports back when it is sent, which the exit waits for.
+        let mut sent = 0;
+        let task = app.update(super::Message::WindowClose);
+        if let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) {
+            use cosmic::iced::futures::StreamExt;
+            while let Some(action) = stream.next().await {
+                if matches!(
+                    action,
+                    cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+                        super::Message::FailureNotified
+                    ))
+                ) {
+                    sent += 1;
+                }
+            }
+        }
+
+        assert_eq!(
+            app.failure_notices_pending, 2,
+            "one notice for the failed operations and one for the password"
+        );
+        assert_eq!(
+            sent, 2,
+            "a notice that is never sent holds the exit for ever"
         );
         Ok(())
     }
