@@ -318,19 +318,43 @@ pub fn retry_operations(operation: &Operation, failures: &[ItemFailure]) -> Vec<
             .map(|(to, paths)| Operation::Copy { paths, to })
             .collect(),
         // A drag-and-drop move may have copied onto another device and kept every source, so
-        // only the skipped items go again; one whose source alone failed to go has reached its
-        // destination already, and is left out.
+        // only the skipped items go again. A source that holds an item whose removal alone failed
+        // was moved on its destination's device, so it goes again whole, as a keyboard move's
+        // does: what reached the destination is only removed, and so are the folders kept for it.
         Operation::Move {
+            paths,
+            to,
             cross_device_copy: true,
-            ..
-        } => by_destination_folder(failures.iter().filter(|failure| !failure.removal))
-            .into_iter()
-            .map(|(to, paths)| Operation::Move {
-                paths,
-                to,
-                cross_device_copy: true,
-            })
-            .collect(),
+        } => {
+            let whole: Vec<PathBuf> = paths
+                .iter()
+                .filter(|source| {
+                    failures
+                        .iter()
+                        .any(|failure| failure.removal && failure.path.starts_with(source))
+                })
+                .cloned()
+                .collect();
+            let mut retries: Vec<Operation> =
+                by_destination_folder(failures.iter().filter(|failure| {
+                    !whole.iter().any(|source| failure.path.starts_with(source))
+                }))
+                .into_iter()
+                .map(|(to, paths)| Operation::Move {
+                    paths,
+                    to,
+                    cross_device_copy: true,
+                })
+                .collect();
+            if !whole.is_empty() {
+                retries.push(Operation::Move {
+                    paths: whole,
+                    to: to.clone(),
+                    cross_device_copy: true,
+                });
+            }
+            retries
+        }
         // Everything else has already left these sources, so moving them again moves only what
         // was skipped, asks again about any file or folder the user chose not to replace, and
         // removes the folders that were kept for them.

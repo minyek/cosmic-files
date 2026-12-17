@@ -11748,11 +11748,12 @@ mod tests {
         );
     }
 
-    // A drag-and-drop move's failed source removals reached their destination already, so Retry
-    // skipped leaves them out and retries the rest, and a drag whose only skips are removals
-    // retries nothing.
+    // A drag-and-drop move's failed source removals reached their destination on its own device,
+    // so Retry skipped moves each source holding one again whole, as it does for a keyboard move,
+    // which removes it and the folders kept for it; the other skipped items go by the folder each
+    // was to land in.
     #[test]
-    fn retry_skipped_of_a_drag_leaves_out_the_sources_it_failed_to_remove() {
+    fn retry_skipped_of_a_drag_retries_the_sources_it_failed_to_remove() {
         let drag = || Operation::Move {
             paths: ["/src/a", "/src/c"].map(PathBuf::from).into(),
             to: PathBuf::from("/dst"),
@@ -11786,13 +11787,27 @@ mod tests {
 
         assert_eq!(
             retry_failed(&failed, &[7]),
+            [
+                Operation::Move {
+                    paths: vec![PathBuf::from("/src/c")],
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: true,
+                },
+                Operation::Move {
+                    paths: vec![PathBuf::from("/src/a")],
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: true,
+                }
+            ]
+        );
+        assert_eq!(
+            retry_failed(&failed, &[8]),
             [Operation::Move {
-                paths: vec![PathBuf::from("/src/c")],
+                paths: vec![PathBuf::from("/src/a")],
                 to: PathBuf::from("/dst"),
                 cross_device_copy: true,
             }]
         );
-        assert_eq!(retry_failed(&failed, &[8]), []);
     }
 
     // The failed-operations dialog says items were skipped only when every operation it lists

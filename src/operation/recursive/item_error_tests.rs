@@ -950,6 +950,33 @@ async fn a_source_that_cannot_be_removed_is_listed_as_a_failed_removal() -> io::
     Ok(())
 }
 
+// A move into a second mount of the source's own folder asks about the item, as about any taken
+// name, and a cancel leaves it whole: the destination is the source itself, seen through the other
+// mount, not another name of it that keeps the file once the source goes.
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn a_move_into_a_bind_mount_of_its_own_folder_keeps_the_item() -> io::Result<()> {
+    if let Some(dir) = std::env::var_os(MOUNTED).map(PathBuf::from) {
+        let src = dir.join("fs/src/a.txt");
+        let (_result, _moved, _skipped) = run_moving(
+            Context::new(Controller::default()),
+            [(src.clone(), dir.join("bind/a.txt"))],
+            MOVE,
+        )
+        .await;
+        assert_eq!(fs::read(&src)?, b"a.txt");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    write_files(&dir.path().join("fs/src"), &["a.txt"])?;
+    fs::create_dir(dir.path().join("bind"))?;
+    rerun_with_mounts(
+        dir.path(),
+        r#"mount --bind "$1/fs/src" "$1/bind""#,
+        "a_move_into_a_bind_mount_of_its_own_folder_keeps_the_item",
+    )
+}
+
 // A dragged symbolic link onto another device stays in its source, even when its target is on
 // that device: the link, not its target, is what moves.
 #[cfg(unix)]
@@ -1154,4 +1181,60 @@ async fn a_move_kept_both_then_skipped_reports_nothing_moved() -> io::Result<()>
         "an item left in its source was reported as moved: {selection:?}"
     );
     Ok(())
+}
+
+// A move onto a name over which its own source file is mounted keeps the source: the name is the
+// source itself, seen through the mount, not another link of it that keeps the file once the source
+// goes.
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn a_move_onto_its_own_file_mounted_over_the_name_keeps_it() -> io::Result<()> {
+    if let Some(dir) = std::env::var_os(MOUNTED).map(PathBuf::from) {
+        let src = dir.join("fs/src/a.txt");
+        let (_result, _moved, _skipped) = run_moving(
+            Context::new(Controller::default()),
+            [(src.clone(), dir.join("fs/dst/a.txt"))],
+            MOVE,
+        )
+        .await;
+        assert_eq!(fs::read(&src)?, b"a.txt");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    write_files(&dir.path().join("fs/src"), &["a.txt"])?;
+    fs::create_dir(dir.path().join("fs/dst"))?;
+    fs::write(dir.path().join("fs/dst/a.txt"), b"")?;
+    rerun_with_mounts(
+        dir.path(),
+        r#"mount --bind "$1/fs/src/a.txt" "$1/fs/dst/a.txt""#,
+        "a_move_onto_its_own_file_mounted_over_the_name_keeps_it",
+    )
+}
+
+// The same holds for a source that has another link elsewhere: the mounted name is still not one.
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn a_move_onto_its_own_linked_file_mounted_over_the_name_keeps_it() -> io::Result<()> {
+    if let Some(dir) = std::env::var_os(MOUNTED).map(PathBuf::from) {
+        let src = dir.join("fs/src/a.txt");
+        let (_result, _moved, _skipped) = run_moving(
+            Context::new(Controller::default()),
+            [(src.clone(), dir.join("fs/dst/a.txt"))],
+            MOVE,
+        )
+        .await;
+        assert_eq!(fs::read(&src)?, b"a.txt");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    write_files(&dir.path().join("fs/src"), &["a.txt"])?;
+    fs::create_dir(dir.path().join("fs/other"))?;
+    fs::hard_link(dir.path().join("fs/src/a.txt"), dir.path().join("fs/other/a.txt"))?;
+    fs::create_dir(dir.path().join("fs/dst"))?;
+    fs::write(dir.path().join("fs/dst/a.txt"), b"")?;
+    rerun_with_mounts(
+        dir.path(),
+        r#"mount --bind "$1/fs/src/a.txt" "$1/fs/dst/a.txt""#,
+        "a_move_onto_its_own_linked_file_mounted_over_the_name_keeps_it",
+    )
 }

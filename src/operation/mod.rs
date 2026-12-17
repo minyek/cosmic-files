@@ -2916,6 +2916,110 @@ mod tests {
         future::join(run, answering).await
     }
 
+    // A move into a folder that names the source's own folder through a symbolic link asks about
+    // the item, as about any taken name, and a cancel leaves it whole, also when the file has
+    // another link elsewhere: the destination is the source itself, not another name of it that
+    // keeps the file once the source goes.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_move_into_its_own_folder_through_a_link_keeps_the_item() -> io::Result<()> {
+        for cross_device_copy in [false, true] {
+            let root = empty_fs()?;
+            let folder = root.path().join("folder");
+            fs::create_dir_all(folder.join("sub"))?;
+            fs::write(folder.join("a.txt"), b"a")?;
+            fs::hard_link(folder.join("a.txt"), root.path().join("a-link.txt"))?;
+            fs::write(folder.join("sub/b.txt"), b"b")?;
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&folder, &link)?;
+
+            for source in [folder.join("a.txt"), folder.join("sub")] {
+                let moving = Operation::Move {
+                    paths: vec![source],
+                    to: link.clone(),
+                    cross_device_copy,
+                };
+                let _ =
+                    perform_answering(moving, Controller::default(), Answers::skip_failed_items())
+                        .await;
+            }
+
+            assert_eq!(
+                fs::read(folder.join("a.txt")).ok().as_deref(),
+                Some(&b"a"[..]),
+                "drag: {cross_device_copy}"
+            );
+            assert_eq!(
+                fs::read(folder.join("sub/b.txt")).ok().as_deref(),
+                Some(&b"b"[..]),
+                "drag: {cross_device_copy}"
+            );
+        }
+        Ok(())
+    }
+
+    // Retry skipped finishes a move whose items reached their destination on its own drive but
+    // whose sources could not be removed, a drag as a keyboard move: each source goes from where
+    // it was, a folder kept for its item included, nothing is asked, and what it held stays at
+    // the destination.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn retry_skipped_finishes_a_move_whose_sources_could_not_be_removed() -> io::Result<()> {
+        for cross_device_copy in [false, true] {
+            let root = empty_fs()?;
+            let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+            fs::create_dir_all(src.join("folder"))?;
+            fs::create_dir_all(src.join("locked"))?;
+            fs::create_dir(&dst)?;
+            fs::write(src.join("folder/a.txt"), b"a")?;
+            fs::write(src.join("locked/b.txt"), b"b")?;
+            let read_only = [src.join("folder"), src.join("locked")];
+            for folder in &read_only {
+                fs::set_permissions(folder, fs::Permissions::from_mode(0o555))?;
+            }
+            let moving = Operation::Move {
+                paths: vec![src.join("folder"), src.join("locked/b.txt")],
+                to: dst.clone(),
+                cross_device_copy,
+            };
+
+            let err = perform_answering(
+                moving.clone(),
+                Controller::default(),
+                Answers::skip_failed_items(),
+            )
+            .await
+            .expect_err("the sources that cannot be removed are skipped");
+            for folder in &read_only {
+                fs::set_permissions(folder, fs::Permissions::from_mode(0o755))?;
+            }
+            let OperationErrorType::Skipped { failures, .. } = &err.kind else {
+                panic!("the move lists what it skipped: {err:?}");
+            };
+            assert!(
+                failures.iter().all(|failure| failure.removal),
+                "{failures:?}"
+            );
+            for retry in item_error::retry_operations(&moving, failures) {
+                perform_answering(retry, Controller::default(), Answers::skip_failed_items())
+                    .await
+                    .expect("the retry finishes the move unasked");
+            }
+
+            assert!(
+                !src.join("folder").exists(),
+                "drag: {cross_device_copy}: the source folder stayed"
+            );
+            assert!(
+                !src.join("locked/b.txt").exists(),
+                "drag: {cross_device_copy}"
+            );
+            assert_eq!(fs::read(dst.join("folder/a.txt"))?, b"a");
+            assert_eq!(fs::read(dst.join("b.txt"))?, b"b");
+        }
+        Ok(())
+    }
+
     // A move that meets several conflicts offers Keep both for each, and the answer puts each
     // source beside what holds its name, which stays as it was.
     #[test(compio::test)]

@@ -512,6 +512,98 @@ async fn the_conflict_count_of_a_move_counts_its_files_and_symlinks() -> io::Res
     Ok(())
 }
 
+// A moved file whose destination is already another name of it, in another folder, is only
+// removed from where it was, unasked, so the count beside Apply to all leaves it out.
+#[test(compio::test)]
+async fn the_conflict_count_leaves_out_a_destination_that_is_a_link_of_its_source() -> io::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let (from, dst) = folders(dir.path())?;
+    fs::write(from.join("a.txt"), b"a")?;
+    fs::write(from.join("b.txt"), b"b")?;
+    fs::hard_link(from.join("a.txt"), dst.join("a.txt"))?;
+    fs::write(dst.join("b.txt"), b"old")?;
+
+    let counts = conflict_counts(
+        &from,
+        &dst,
+        Method::Move {
+            cross_device_copy: true,
+        },
+    )
+    .await;
+
+    assert_eq!(counts, [1]);
+    assert!(!from.join("a.txt").exists());
+    assert_eq!(fs::read(dst.join("a.txt"))?, b"a");
+    Ok(())
+}
+
+// A move onto a symbolic link to its own source asks about it, as about any symbolic link there:
+// the link holds no name of the file, so nothing would keep it once the source went.
+#[test(compio::test)]
+async fn a_move_onto_a_symlink_to_its_own_source_asks_and_keeps_it_on_skip() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, dst) = folders(dir.path())?;
+    fs::write(from.join("a.txt"), b"a")?;
+    symlink(from.join("a.txt"), dst.join("a.txt"))?;
+    let asked = Rc::new(Cell::new(0));
+    let ctx = answering_replace(
+        Context::new(Controller::default()),
+        &asked,
+        ReplaceResult::Skip(false),
+    );
+
+    let (result, _skipped) = run(
+        ctx,
+        &from,
+        &dst,
+        Method::Move {
+            cross_device_copy: false,
+        },
+    )
+    .await;
+
+    result.expect("skipping the replace ends the move without an error");
+    assert_eq!(asked.get(), 1);
+    assert_eq!(fs::read(from.join("a.txt"))?, b"a");
+    Ok(())
+}
+
+// A move onto a file of its name asks about it also when the source has another link elsewhere:
+// only a link at the destination itself keeps the file once the source goes.
+#[test(compio::test)]
+async fn a_move_of_a_linked_file_onto_another_file_asks_and_keeps_it_on_skip() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, dst) = folders(dir.path())?;
+    fs::write(from.join("a.txt"), b"a")?;
+    fs::create_dir(dir.path().join("other"))?;
+    fs::hard_link(from.join("a.txt"), dir.path().join("other/a.txt"))?;
+    fs::write(dst.join("a.txt"), b"old")?;
+    let asked = Rc::new(Cell::new(0));
+    let ctx = answering_replace(
+        Context::new(Controller::default()),
+        &asked,
+        ReplaceResult::Skip(false),
+    );
+
+    let (result, _skipped) = run(
+        ctx,
+        &from,
+        &dst,
+        Method::Move {
+            cross_device_copy: false,
+        },
+    )
+    .await;
+
+    result.expect("skipping the replace ends the move without an error");
+    assert_eq!(asked.get(), 1);
+    assert_eq!(fs::read(from.join("a.txt"))?, b"a");
+    assert_eq!(fs::read(dst.join("a.txt"))?, b"old");
+    Ok(())
+}
+
 // An item at the name of one that the operation placed is kept beside it unasked, so the count
 // beside Apply to all leaves it out.
 #[test(compio::test)]
@@ -662,4 +754,11 @@ fn placed_holds_each_placed_spelling_of_one_name() -> io::Result<()> {
         assert!(placed.holds_at_or_above(path), "{}", path.display());
     }
     Ok(())
+}
+
+// Where the kernel reports no mount ids, two entries are not known to share a mount, so a file
+// mounted over a name is not taken for another link of it, whose removal would lose the file.
+#[test]
+fn missing_mount_ids_are_not_one_mount() {
+    assert!(!super::one_mount(None, None));
 }

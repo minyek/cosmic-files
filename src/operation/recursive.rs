@@ -627,6 +627,41 @@ fn link_unavailable(err: &std::io::Error) -> bool {
         .is_some_and(|code| UNAVAILABLE.contains(&code))
 }
 
+/// Whether `from` and `to` are two entries of one file, each in a folder of its own and on one
+/// mount, so that removing `from` leaves the file at `to`. Two spellings of one entry, through a
+/// linked folder, a second mount of its folder or a drive that ignores letter case, share their
+/// folder; a file mounted over another name is on a mount of its own, which only a kernel that
+/// reports mount ids tells, so without them no two entries are known to be one file; and a file
+/// that a network drive numbers like another, without being a link of it, has no second entry.
+#[cfg(unix)]
+fn other_link_of(from: &Path, to: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let folder = |path: &Path| -> Option<super::Identity> {
+        super::identity_of(&fs::metadata(path.parent()?).ok()?)
+    };
+    let (Ok(entry), Ok(other)) = (fs::symlink_metadata(from), fs::symlink_metadata(to)) else {
+        return false;
+    };
+    entry.nlink() > 1
+        && super::identity_of(&entry) == super::identity_of(&other)
+        && one_mount(mount_id(from), mount_id(to))
+        && folder(from)
+            .is_some_and(|from_folder| folder(to).is_some_and(|to_folder| to_folder != from_folder))
+}
+
+/// Whether two mount ids name one mount: a mount the kernel did not report matches none, so a
+/// file mounted over a name is never taken for another link of it.
+#[cfg(unix)]
+fn one_mount(from: Option<u64>, to: Option<u64>) -> bool {
+    from.is_some_and(|mount| to == Some(mount))
+}
+
+/// Without inode numbers, no two entries are known to be one file.
+#[cfg(not(unix))]
+fn other_link_of(_from: &Path, _to: &Path) -> bool {
+    false
+}
+
 /// Whether `path` holds what a copy offers to replace: a file, or a symlink, which `is_file`
 /// does not report when it dangles or points at a folder.
 fn is_conflict(path: &Path) -> bool {
@@ -635,7 +670,8 @@ fn is_conflict(path: &Path) -> bool {
 
 /// How many items the Replace dialog may ask about. Nothing under a folder whose destination is
 /// a symlink is asked about: Replace makes that folder anew, and Skip leaves it whole. Nor is an
-/// item at or under one that the operation placed, which is never replaced.
+/// item at or under one that the operation placed, which is never replaced, or a moved file whose
+/// destination is already another name of it, which is only removed from where it was.
 fn count_conflicts(ops: &[Op], placed: &Placed) -> usize {
     let mut linked_folders: Vec<&Path> = Vec::new();
     let mut conflicts = 0;
@@ -651,7 +687,8 @@ fn count_conflicts(ops: &[Op], placed: &Placed) -> usize {
                 linked_folders.push(&op.to);
                 true
             }
-            OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. } => is_conflict(&op.to),
+            OpKind::Copy | OpKind::Symlink { .. } => is_conflict(&op.to),
+            OpKind::Move { .. } => is_conflict(&op.to) && !other_link_of(&op.from, &op.to),
             _ => false,
         };
         if asks && !placed.holds_at_or_above(&op.to) {
@@ -754,6 +791,10 @@ impl Op {
     ) -> Result<OpResult, Box<dyn Error>> {
         match self.kind {
             OpKind::Copy => return self.run_inner_copy(ctx, progress).await,
+            // A destination that is already another name of the source, in another folder, is
+            // what an earlier try brought there before its source could not be removed, or a link
+            // the user made: either way it holds the source, so only the removal is left.
+            OpKind::Move { .. } if other_link_of(&self.from, &self.to) => {}
             OpKind::Move { cross_device_copy } => {
                 // Remove `to` if overwriting and it is an existing file or symlink
                 if is_conflict(&self.to) {
