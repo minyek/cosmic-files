@@ -238,6 +238,7 @@ fn skipped_items(err: &OperationError) -> Option<&[ItemFailure]> {
             Some(skipped)
         }
         OperationErrorType::Generic(_)
+        | OperationErrorType::Failed { .. }
         | OperationErrorType::PasswordRequired { .. }
         | OperationErrorType::Cancelled { .. } => None,
     }
@@ -274,9 +275,9 @@ fn failed_operations_all_skipped<C>(
 }
 
 /// The operations that run again what the listed failed operations did not finish: an operation
-/// that failed outright runs as it was, one that skipped items runs those items again, also the
-/// items an extract skipped before it stopped for a password, and one that was cancelled or has
-/// left the history adds none.
+/// that failed outright runs as it was, except a move that had moved some sources, which runs only
+/// the others; one that skipped items runs those items again, also the items an extract skipped
+/// before it stopped for a password; and one that was cancelled or has left the history adds none.
 pub(crate) fn retry_failed<C>(
     failed_operations: &BTreeMap<u64, (Operation, C, OperationError)>,
     ids: &[u64],
@@ -285,6 +286,30 @@ pub(crate) fn retry_failed<C>(
         .filter_map(|id| failed_operations.get(id))
         .flat_map(|(operation, _, err)| match &err.kind {
             OperationErrorType::Generic(_) => vec![operation.clone()],
+            // The sources it moved are no longer where they were, so only the rest is retried.
+            OperationErrorType::Failed { selection, .. } => match operation {
+                Operation::Move {
+                    paths,
+                    to,
+                    cross_device_copy,
+                } => {
+                    let rest: Vec<PathBuf> = paths
+                        .iter()
+                        .filter(|path| !selection.moved.contains(path))
+                        .cloned()
+                        .collect();
+                    if rest.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Operation::Move {
+                            paths: rest,
+                            to: to.clone(),
+                            cross_device_copy: *cross_device_copy,
+                        }]
+                    }
+                }
+                other => vec![other.clone()],
+            },
             OperationErrorType::Skipped { failures, .. } => {
                 item_error::retry_operations(operation, failures)
             }
@@ -5241,6 +5266,7 @@ impl App {
                 // was cancelled or a cancel came after it had ended.
                 if let (
                     OperationErrorType::Cancelled { selection }
+                    | OperationErrorType::Failed { selection, .. }
                     | OperationErrorType::Skipped { selection, .. },
                     Operation::Move { to, .. },
                 ) = (&err.kind, &op)
@@ -5265,7 +5291,9 @@ impl App {
                 // Only show dialog if not cancelled
                 if !controller.is_cancelled() {
                     match &err.kind {
-                        OperationErrorType::Generic(_) | OperationErrorType::Cancelled { .. } => {
+                        OperationErrorType::Generic(_)
+                        | OperationErrorType::Failed { .. }
+                        | OperationErrorType::Cancelled { .. } => {
                             failed.push(id);
                         }
                         // What the operation did is shown as a success would show it.
@@ -11277,6 +11305,100 @@ mod tests {
                 selection: OperationSelection::default(),
             },
         }
+    }
+
+    fn failed_moving(moved: &[&str]) -> OperationError {
+        let selection = crate::operation::OperationSelection {
+            moved: moved.iter().map(PathBuf::from).collect(),
+            ..Default::default()
+        };
+        OperationError {
+            kind: OperationErrorType::Failed {
+                message: "failed to sync".to_string(),
+                selection,
+            },
+        }
+    }
+
+    // A move that failed after renaming some sources whole points the favorites of those sources
+    // at their new place, and a retry runs only the sources it did not move.
+    #[tokio::test]
+    async fn a_move_that_failed_after_renaming_follows_the_favorites_and_retries_the_rest()
+    -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        app.config.favorites = vec![
+            crate::config::Favorite::Path(PathBuf::from("/src/photos")),
+            crate::config::Favorite::Path(PathBuf::from("/src/notes")),
+        ];
+        let id = 7;
+        let moving = Operation::Move {
+            paths: ["/src/photos", "/src/notes"].map(PathBuf::from).into(),
+            to: PathBuf::from("/dst"),
+            cross_device_copy: false,
+        };
+        app.pending_operations
+            .insert(id, (moving.clone(), Controller::default()));
+
+        let _ = app.update(super::Message::PendingError(
+            id,
+            failed_moving(&["/src/photos"]),
+        ));
+
+        assert_eq!(
+            app.config.favorites,
+            [
+                crate::config::Favorite::Path(PathBuf::from("/dst/photos")),
+                crate::config::Favorite::Path(PathBuf::from("/src/notes")),
+            ]
+        );
+        let failed = BTreeMap::from([(id, (moving, (), failed_moving(&["/src/photos"])))]);
+        let retried = super::retry_failed(&failed, &[id]);
+        assert_eq!(retried.len(), 1);
+        let Operation::Move { paths, .. } = &retried[0] else {
+            panic!("expected a move");
+        };
+        assert_eq!(paths.as_ref(), [PathBuf::from("/src/notes")]);
+        Ok(())
+    }
+
+    // A move that failed after renaming some sources whole is listed in the failed-operations
+    // dialog with its error, as any operation that failed is.
+    #[tokio::test]
+    async fn a_move_that_failed_after_renaming_is_listed_with_its_error() -> std::io::Result<()> {
+        use cosmic::Application;
+        let dir = tempfile::TempDir::new()?;
+        let mut app = test_app(&dir);
+        let id = 7;
+        app.pending_operations.insert(
+            id,
+            (
+                Operation::Move {
+                    paths: ["/src/photos", "/src/notes"].map(PathBuf::from).into(),
+                    to: PathBuf::from("/dst"),
+                    cross_device_copy: false,
+                },
+                Controller::default(),
+            ),
+        );
+
+        let _ = app.update(super::Message::PendingError(
+            id,
+            failed_moving(&["/src/photos"]),
+        ));
+
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(super::DialogPage::FailedOperations(ids)) if ids == &[id]
+        ));
+        assert!(
+            failed_operation_text(&app.failed_operations, id)
+                .is_some_and(|text| text.ends_with("\nfailed to sync")),
+            "{:?}",
+            failed_operation_text(&app.failed_operations, id)
+        );
+        Ok(())
     }
 
     /// `skipped(items)` from a move that removed the sources `moved`.

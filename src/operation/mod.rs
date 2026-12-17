@@ -1526,6 +1526,14 @@ async fn copy_or_move(
                     kind: OperationErrorType::Cancelled { selection },
                 });
             }
+            // A failure after some sources were renamed whole keeps what the move did.
+            Err(OperationError {
+                kind: OperationErrorType::Generic(message),
+            }) if !selection.moved.is_empty() || !selection.kept_both.is_empty() => {
+                return Err(OperationError {
+                    kind: OperationErrorType::Failed { message, selection },
+                });
+            }
             Err(err) => return Err(err),
         };
         if flow == OpFlow::Cancelled {
@@ -1848,6 +1856,12 @@ pub enum OperationErrorType {
     Cancelled {
         selection: OperationSelection,
     },
+    /// An operation failed outright after doing part of its work, which stands: a move that
+    /// renamed some sources whole before it failed.
+    Failed {
+        message: String,
+        selection: OperationSelection,
+    },
 }
 #[derive(Clone, Debug)]
 pub struct OperationError {
@@ -1895,7 +1909,9 @@ impl std::error::Error for OperationError {}
 impl std::fmt::Display for OperationError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
-            OperationErrorType::Generic(s) => s.fmt(f),
+            OperationErrorType::Generic(s) | OperationErrorType::Failed { message: s, .. } => {
+                s.fmt(f)
+            }
             OperationErrorType::PasswordRequired { skipped, .. } => {
                 f.write_str("Password required")?;
                 if !skipped.is_empty() {
@@ -3402,6 +3418,40 @@ mod tests {
         Ok(())
     }
 
+    // A move that fails outright after renaming some sources whole keeps what it did: the error
+    // names the sources it moved, so that their favorites follow them and a retry leaves them be.
+    #[test(compio::test)]
+    async fn a_move_that_fails_after_renaming_reports_what_it_moved() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+        fs::create_dir_all(&src)?;
+        fs::create_dir(&dst)?;
+        fs::write(src.join("a.txt"), "a")?;
+        fs::write(src.join("b.txt"), "b")?;
+        fs::write(dst.join("b.txt"), "old")?;
+        let controller = Controller::default();
+        assert!(controller.fail(), "the controller fails");
+
+        let err = perform_answering(
+            Operation::Move {
+                paths: vec![src.join("a.txt"), src.join("b.txt")],
+                to: dst.clone(),
+                cross_device_copy: false,
+            },
+            controller,
+            Answers::skip_failed_items(),
+        )
+        .await
+        .expect_err("the move fails");
+
+        let OperationErrorType::Failed { selection, .. } = err.kind else {
+            panic!("expected a failure that keeps what the move did, got {err:?}");
+        };
+        assert_eq!(selection.moved, [src.join("a.txt")]);
+        assert!(dst.join("a.txt").exists() && src.join("b.txt").exists());
+        Ok(())
+    }
+
     // A name that Keep both gives an item is never one that a later source of the same operation
     // is to be written under: that source finds the name free, is not asked about, and no answer
     // for the first item can remove it.
@@ -4318,8 +4368,9 @@ mod tests {
             .await
             .expect_err("a failed move is not a success");
 
+        // It reports the failure, and keeps what the move had renamed.
         assert!(
-            matches!(err.kind, OperationErrorType::Generic(_)),
+            matches!(err.kind, OperationErrorType::Failed { .. }),
             "{err:?}"
         );
         assert!(controller.is_failed());
