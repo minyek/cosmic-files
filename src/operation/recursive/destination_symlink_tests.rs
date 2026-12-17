@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{FileTypeExt, symlink};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -509,5 +509,157 @@ async fn the_conflict_count_of_a_move_counts_its_files_and_symlinks() -> io::Res
     .await;
 
     assert_eq!(counts.first(), Some(&2));
+    Ok(())
+}
+
+// An item at the name of one that the operation placed is kept beside it unasked, so the count
+// beside Apply to all leaves it out.
+#[test(compio::test)]
+async fn the_conflict_count_leaves_out_what_meets_a_placed_item() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (from, dst) = folders(dir.path())?;
+    fs::write(from.join("a.txt"), b"a")?;
+    fs::write(from.join("b.txt"), b"b")?;
+    fs::write(dst.join("a.txt"), b"placed")?;
+    fs::write(dst.join("b.txt"), b"old")?;
+    let counts = Rc::new(RefCell::new(Vec::new()));
+    let ctx = Context::new(Controller::default())
+        .placed([dst.join("a.txt")])
+        .on_replace({
+            let counts = counts.clone();
+            move |_op, count| {
+                counts.borrow_mut().push(count);
+                Box::pin(async { ReplaceResult::Skip(false) })
+            }
+        });
+
+    let (result, _skipped) = run(ctx, &from, &dst, Method::Copy).await;
+
+    result.expect("skipping the replace ends the copy without an error");
+    assert_eq!(counts.take(), [1]);
+    assert_eq!(fs::read(dst.join("a.txt"))?, b"placed");
+    Ok(())
+}
+
+// An item is the operation's own when it, or a folder above it, is one that the operation placed,
+// also under a name that differs only in letter case, which a drive that ignores case holds as the
+// same item; a folder that holds a placed item, or an item beside one, is not.
+#[test]
+fn placed_holds_a_placed_item_or_a_folder_above_it_in_any_case() {
+    let mut placed = super::Placed::default();
+    for path in ["/d/Report.txt", "/d/Sub"] {
+        placed.insert(PathBuf::from(path));
+    }
+    for (path, own) in [
+        ("/d/Report.txt", true),
+        ("/d/report.txt", true),
+        ("/d/Sub", true),
+        ("/d/sub/deeper/a.txt", true),
+        ("/d", false),
+        ("/d/Report.txt.bak", false),
+        ("/d/other.txt", false),
+    ] {
+        assert_eq!(placed.holds_at_or_above(Path::new(path)), own, "{path}");
+    }
+}
+
+// A name that differs only in letter case from a placed item is that item where its folder lists
+// one entry of the two spellings, as a drive that ignores case does, and another item where the
+// folder lists both.
+#[test]
+fn placed_tells_a_second_spelling_apart_only_where_its_folder_lists_both() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (placed_path, other_spelling) =
+        (dir.path().join("Report.txt"), dir.path().join("report.txt"));
+    fs::write(&placed_path, b"placed")?;
+    let mut placed = super::Placed::default();
+    placed.insert(placed_path);
+    assert!(placed.holds_at_or_above(&other_spelling));
+
+    fs::write(&other_spelling, b"there before")?;
+    if fs::read_dir(dir.path())?.count() < 2 {
+        writeln!(
+            io::stderr(),
+            "skipped: the temporary drive ignores letter case"
+        )?;
+        return Ok(());
+    }
+    assert!(!placed.holds_at_or_above(&other_spelling));
+    Ok(())
+}
+
+// A second spelling of a placed item that its folder does not list is that item, even beside an
+// entry that differs from the placed name only by an invisible character, which a drive that ignores
+// letter case but not such characters lists as another item.
+#[test]
+fn placed_holds_a_second_spelling_its_folder_does_not_list() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("a.txt"), b"placed")?;
+    fs::write(dir.path().join("a\u{200B}.txt"), b"there before")?;
+    let mut placed = super::Placed::default();
+    placed.insert(dir.path().join("a.txt"));
+    assert!(placed.holds_at_or_above(&dir.path().join("A.txt")));
+    Ok(())
+}
+
+// An item under a folder whose name differs only in letter case from the folder of a placed item
+// is another item where the folder above lists both folder names, as a drive that tells case apart
+// does.
+#[test]
+fn placed_tells_apart_an_item_under_a_second_spelling_of_its_folder() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (upper, lower) = (dir.path().join("Sub"), dir.path().join("sub"));
+    fs::create_dir(&upper)?;
+    if lower.exists() {
+        writeln!(
+            io::stderr(),
+            "skipped: the temporary drive ignores letter case"
+        )?;
+        return Ok(());
+    }
+    fs::create_dir(&lower)?;
+    fs::write(upper.join("x.txt"), b"placed")?;
+    fs::write(lower.join("x.txt"), b"there before")?;
+    let mut placed = super::Placed::default();
+    placed.insert(upper.join("x.txt"));
+    assert!(!placed.holds_at_or_above(&lower.join("x.txt")));
+    Ok(())
+}
+
+// A folder that lists another spelling of a placed folder's name than the one the operation wrote
+// under, as a drive that ignores letter case lists the folder that was there before, holds the
+// two spellings as one folder.
+#[test]
+fn placed_holds_an_item_under_the_spelling_that_its_folder_lists() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("SUB"))?;
+    fs::write(dir.path().join("SUB").join("x.txt"), b"placed")?;
+    let mut placed = super::Placed::default();
+    placed.insert(dir.path().join("Sub").join("x.txt"));
+    assert!(placed.holds_at_or_above(&dir.path().join("SUB").join("x.txt")));
+    Ok(())
+}
+
+// Each spelling of one name that the operation placed is its own, whichever it placed first, as on
+// a drive that tells letter case apart, where the two are items of their own.
+#[test]
+fn placed_holds_each_placed_spelling_of_one_name() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (upper, lower) = (dir.path().join("A.txt"), dir.path().join("a.txt"));
+    fs::write(&upper, b"first")?;
+    fs::write(&lower, b"second")?;
+    if fs::read_dir(dir.path())?.count() < 2 {
+        writeln!(
+            io::stderr(),
+            "skipped: the temporary drive ignores letter case"
+        )?;
+        return Ok(());
+    }
+    let mut placed = super::Placed::default();
+    placed.insert(upper.clone());
+    placed.insert(lower.clone());
+    for path in [&upper, &lower] {
+        assert!(placed.holds_at_or_above(path), "{}", path.display());
+    }
     Ok(())
 }

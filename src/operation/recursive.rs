@@ -130,6 +130,9 @@ pub struct Context {
     /// The destination of every item of the operation, by its `planned_key`, which a Keep both
     /// name avoids so that no item finds its name taken by an item placed for another.
     planned: HashSet<String>,
+    /// What the operation itself has placed. A later item that meets one keeps both instead of
+    /// replacing what this operation put there.
+    placed: Placed,
     remaining_conflicts: usize,
     policy: ErrorPolicy,
     progress_interval: Duration,
@@ -160,10 +163,19 @@ impl Context {
             replace_result_opt: None,
             kept_both: HashMap::new(),
             planned: HashSet::new(),
+            placed: Placed::default(),
             remaining_conflicts: 0,
             policy: ErrorPolicy::default(),
             progress_interval: PROGRESS_INTERVAL,
         }
+    }
+
+    /// Marks `paths` as placed by this operation already, whole items, folders included.
+    pub fn placed(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        for path in paths {
+            self.placed.insert(path);
+        }
+        self
     }
 
     pub async fn recursive_copy_or_move(
@@ -250,7 +262,7 @@ impl Context {
         cleanup_ops.reverse();
         ops.append(&mut cleanup_ops);
 
-        self.remaining_conflicts = count_conflicts(&ops);
+        self.remaining_conflicts = count_conflicts(&ops, &self.placed);
         self.planned = ops
             .iter()
             .filter(|op| !op.is_cleanup)
@@ -308,6 +320,9 @@ impl Context {
                 && let Some(parent) = op.to.parent()
             {
                 dirty_dirs.insert(parent.to_path_buf());
+            }
+            if !op.is_cleanup && flow == OpFlow::Continue && !matches!(op.kind, OpKind::Mkdir) {
+                self.placed.insert(op.to.clone());
             }
             if let Some(file) = sync_file {
                 dirty_fds.push((file, op.to.clone()));
@@ -424,7 +439,17 @@ impl Context {
     }
 
     async fn replace(&mut self, op: &Op) -> Result<ControlFlow<OpResult, PathBuf>, Box<dyn Error>> {
+        // An item that this operation placed is never replaced by another of its own items: a
+        // later file or symlink is kept beside it, unasked, so that neither is lost. A folder
+        // cannot go beside it, since what it holds is planned under its name, so it fails as an
+        // item, which the user can retry or skip.
+        let own = self.placed.holds_at_or_above(&op.to);
+        if own && matches!(op.kind, OpKind::Mkdir) {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+                .context("failed to create folder")?;
+        }
         let replace_result = match self.replace_result_opt {
+            _ if own => ReplaceResult::KeepBoth,
             Some(result) => result,
             None => (self.on_replace)(op, self.remaining_conflicts).await,
         };
@@ -609,8 +634,9 @@ fn is_conflict(path: &Path) -> bool {
 }
 
 /// How many items the Replace dialog may ask about. Nothing under a folder whose destination is
-/// a symlink is asked about: Replace makes that folder anew, and Skip leaves it whole.
-fn count_conflicts(ops: &[Op]) -> usize {
+/// a symlink is asked about: Replace makes that folder anew, and Skip leaves it whole. Nor is an
+/// item at or under one that the operation placed, which is never replaced.
+fn count_conflicts(ops: &[Op], placed: &Placed) -> usize {
     let mut linked_folders: Vec<&Path> = Vec::new();
     let mut conflicts = 0;
     for op in ops {
@@ -620,18 +646,73 @@ fn count_conflicts(ops: &[Op]) -> usize {
         {
             continue;
         }
-        match op.kind {
+        let asks = match op.kind {
             OpKind::Mkdir if op.to.is_symlink() => {
                 linked_folders.push(&op.to);
-                conflicts += 1;
+                true
             }
-            OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. } if is_conflict(&op.to) => {
-                conflicts += 1;
-            }
-            _ => {}
+            OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. } => is_conflict(&op.to),
+            _ => false,
+        };
+        if asks && !placed.holds_at_or_above(&op.to) {
+            conflicts += 1;
         }
     }
     conflicts
+}
+
+/// What an operation itself has placed: sources renamed whole, and each item it has written.
+#[derive(Default)]
+struct Placed {
+    /// Each placed path, by its `planned_key`.
+    by_key: HashMap<String, Vec<PathBuf>>,
+}
+
+impl Placed {
+    fn insert(&mut self, path: PathBuf) {
+        self.by_key
+            .entry(planned_key(&path))
+            .or_default()
+            .push(path);
+    }
+
+    /// Whether `path`, or a folder above it, is an item that the operation placed: a placed path
+    /// itself, or another spelling of one that its drive can hold as the same item, as a drive
+    /// that ignores letter case does, since no folder lists both spellings as entries of their own.
+    fn holds_at_or_above(&self, path: &Path) -> bool {
+        !self.by_key.is_empty()
+            && path.ancestors().any(|path| {
+                self.by_key.get(&planned_key(path)).is_some_and(|placed| {
+                    placed
+                        .iter()
+                        .any(|placed| !lists_both_spellings(placed, path))
+                })
+            })
+    }
+}
+
+/// Whether the folder in which `a` and `b` first differ lists the name of each of them as an
+/// entry, as only a drive that tells the two spellings apart can. A folder that tells letter case
+/// apart inside one that ignores it is not told apart from the first.
+fn lists_both_spellings(a: &Path, b: &Path) -> bool {
+    let mut folder = PathBuf::new();
+    for (a_part, b_part) in a.components().zip(b.components()) {
+        if a_part != b_part {
+            return fs::read_dir(&folder).is_ok_and(|entries| {
+                let (mut lists_a, mut lists_b) = (false, false);
+                for name in entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name())
+                {
+                    lists_a |= name == a_part.as_os_str();
+                    lists_b |= name == b_part.as_os_str();
+                }
+                lists_a && lists_b
+            });
+        }
+        folder.push(a_part);
+    }
+    false
 }
 
 impl Op {

@@ -1425,7 +1425,7 @@ async fn copy_or_move(
         //TODO: allow rename to be used for directories in recursive context?
 
         // The sources renamed whole, and the pairs left to move item by item.
-        let (renamed, from_to_pairs): (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>) =
+        let (renamed_pairs, from_to_pairs): (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>) =
             if matches!(method, Method::Move { .. }) {
                 // One rename at a time, so that each check sees the names earlier renames took.
                 stream::iter(from_to_pairs_iter)
@@ -1440,7 +1440,7 @@ async fn copy_or_move(
                         match rename_noreplace_where_supported(&from, &to).await {
                             Ok(()) => {
                                 log::info!("renamed {} to {}", from.display(), to.display());
-                                ControlFlow::Break(from)
+                                ControlFlow::Break((from, to))
                             }
                             Err(err) => {
                                 log::info!(
@@ -1457,7 +1457,7 @@ async fn copy_or_move(
                         (Vec::new(), Vec::new()),
                         |(mut renamed, mut pairs), pair| async move {
                             match pair {
-                                ControlFlow::Break(from) => renamed.push(from),
+                                ControlFlow::Break(renamed_pair) => renamed.push(renamed_pair),
                                 ControlFlow::Continue(from_to) => pairs.push(from_to),
                             }
                             (renamed, pairs)
@@ -1468,7 +1468,10 @@ async fn copy_or_move(
                 (Vec::new(), from_to_pairs_iter.collect())
             };
 
-        let mut context = Context::new(controller.clone());
+        // What the renames placed is this operation's own: no later conflict replaces it.
+        let renamed: Vec<PathBuf> = renamed_pairs.iter().map(|(from, _)| from.clone()).collect();
+        let mut context =
+            Context::new(controller.clone()).placed(renamed_pairs.into_iter().map(|(_, to)| to));
 
         {
             let controller = controller.clone();
@@ -3053,6 +3056,352 @@ mod tests {
         Ok(())
     }
 
+    // An item that an operation placed is never replaced by another of its own items, whatever
+    // the answer to a conflict would be: the later one is kept beside it, unasked. A move places
+    // its first source by renaming it whole, a copy writes it, and either way two sources of one
+    // name from different folders both survive.
+    async fn same_named_sources_both_survive(move_them: bool) -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("dst"),
+        );
+        for dir in [&one, &two, &dst] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(one.join("a.txt"), "first")?;
+        fs::write(two.join("a.txt"), "second")?;
+        let paths = vec![one.join("a.txt"), two.join("a.txt")];
+        let operation = if move_them {
+            Operation::Move {
+                paths,
+                to: dst.clone(),
+                cross_device_copy: false,
+            }
+        } else {
+            Operation::Copy {
+                paths,
+                to: dst.clone(),
+            }
+        };
+
+        let (result, offered) =
+            perform_recording_keep_both(operation, ReplaceResult::Replace(true)).await;
+
+        result.expect("the operation succeeds");
+        assert!(offered.is_empty(), "asked about an item it placed");
+        let mut contents: Vec<String> = fs::read_dir(&dst)?
+            .map(|entry| fs::read_to_string(entry?.path()))
+            .collect::<io::Result<_>>()?;
+        contents.sort();
+        assert_eq!(contents, ["first", "second"]);
+        Ok(())
+    }
+
+    #[test(compio::test)]
+    async fn a_move_keeps_both_of_two_same_named_sources() -> io::Result<()> {
+        same_named_sources_both_survive(true).await
+    }
+
+    #[test(compio::test)]
+    async fn a_copy_keeps_both_of_two_same_named_sources() -> io::Result<()> {
+        same_named_sources_both_survive(false).await
+    }
+
+    // A folder cannot be kept beside a symlink of its name that the same operation placed, and
+    // replacing the link would lose it: the folder fails as an item instead, unasked, and skipping
+    // it leaves the link and the folder's source as they were.
+    #[cfg(unix)]
+    async fn a_folder_meeting_a_placed_symlink_fails(move_them: bool) -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("dst"),
+        );
+        for dir in [&one, &two, &dst] {
+            fs::create_dir(dir)?;
+        }
+        std::os::unix::fs::symlink("anywhere", one.join("x"))?;
+        fs::create_dir(two.join("x"))?;
+        fs::write(two.join("x/a.txt"), "a")?;
+        let paths = vec![one.join("x"), two.join("x")];
+        let operation = if move_them {
+            Operation::Move {
+                paths,
+                to: dst.clone(),
+                cross_device_copy: false,
+            }
+        } else {
+            Operation::Copy {
+                paths,
+                to: dst.clone(),
+            }
+        };
+
+        let (result, offered) =
+            perform_recording_keep_both(operation, ReplaceResult::Replace(true)).await;
+
+        assert!(offered.is_empty(), "asked to replace a symlink it placed");
+        let err = result.expect_err("the folder is skipped");
+        assert_eq!(skipped_paths(&err), [two.join("x")]);
+        assert_eq!(fs::read_link(dst.join("x"))?, Path::new("anywhere"));
+        assert_eq!(fs::read_dir(&dst)?.count(), 1);
+        assert_eq!(fs::read_to_string(two.join("x/a.txt"))?, "a");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_move_never_replaces_a_symlink_it_placed_with_a_folder() -> io::Result<()> {
+        a_folder_meeting_a_placed_symlink_fails(true).await
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn a_copy_never_replaces_a_symlink_it_placed_with_a_folder() -> io::Result<()> {
+        a_folder_meeting_a_placed_symlink_fails(false).await
+    }
+
+    // An item that the user skipped at a conflict stays where it was and is not the operation's
+    // own: a later source of its name is asked about it again.
+    #[test(compio::test)]
+    async fn a_later_source_is_asked_about_an_item_an_earlier_one_skipped() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("dst"),
+        );
+        for dir in [&one, &two, &dst] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(one.join("a.txt"), "first")?;
+        fs::write(two.join("a.txt"), "second")?;
+        fs::write(dst.join("a.txt"), "old")?;
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![one.join("a.txt"), two.join("a.txt")],
+                to: dst.clone(),
+            },
+            ReplaceResult::Skip(false),
+        )
+        .await;
+
+        result.expect("skipped conflicts are not failures");
+        assert_eq!(offered, [true, true]);
+        assert_eq!(fs::read_dir(&dst)?.count(), 1);
+        assert_eq!(fs::read_to_string(dst.join("a.txt"))?, "old");
+        Ok(())
+    }
+
+    // Duplicating an item in its own folder together with a source from elsewhere that has the
+    // duplicate's name keeps both: the later source meets the duplicate this copy placed.
+    #[test(compio::test)]
+    async fn a_duplicate_and_a_source_with_its_name_both_survive() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (here, there) = (root.path().join("here"), root.path().join("there"));
+        fs::create_dir(&here)?;
+        fs::create_dir(&there)?;
+        fs::write(here.join("a.txt"), "a")?;
+        let duplicate = super::copy_unique_path(&here.join("a.txt"), &here);
+        let named_like_it = there.join(duplicate.file_name().expect("the duplicate has a name"));
+        fs::write(&named_like_it, "there")?;
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![here.join("a.txt"), named_like_it],
+                to: here.clone(),
+            },
+            ReplaceResult::Replace(true),
+        )
+        .await;
+
+        result.expect("the copy succeeds");
+        assert!(offered.is_empty(), "asked about the duplicate it placed");
+        assert_eq!(fs::read_to_string(&duplicate)?, "a");
+        let mut contents: Vec<String> = fs::read_dir(&here)?
+            .map(|entry| fs::read_to_string(entry?.path()))
+            .collect::<io::Result<_>>()?;
+        contents.sort();
+        assert_eq!(contents, ["a", "a", "there"]);
+        Ok(())
+    }
+
+    // Replace for all replaces every later item that held its name before the operation, and
+    // never one that the operation placed: that one is kept beside it.
+    #[test(compio::test)]
+    async fn replace_for_all_replaces_what_was_there_and_keeps_what_the_copy_placed()
+    -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("dst"),
+        );
+        for dir in [&one, &two, &dst] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(one.join("a.txt"), "first")?;
+        fs::write(one.join("b.txt"), "b")?;
+        fs::write(two.join("a.txt"), "second")?;
+        fs::write(dst.join("a.txt"), "old")?;
+        fs::write(dst.join("b.txt"), "old")?;
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![one.join("a.txt"), one.join("b.txt"), two.join("a.txt")],
+                to: dst.clone(),
+            },
+            ReplaceResult::Replace(true),
+        )
+        .await;
+
+        result.expect("the copy succeeds");
+        assert_eq!(offered.len(), 1, "Replace for all asked again");
+        assert_eq!(fs::read_to_string(dst.join("a.txt"))?, "first");
+        assert_eq!(fs::read_to_string(dst.join("b.txt"))?, "b");
+        let mut contents: Vec<String> = fs::read_dir(&dst)?
+            .map(|entry| fs::read_to_string(entry?.path()))
+            .collect::<io::Result<_>>()?;
+        contents.sort();
+        assert_eq!(contents, ["b", "first", "second"]);
+        Ok(())
+    }
+
+    // On a drive that tells letter case apart, an item whose name differs only in letter case from
+    // one that the operation placed held its name before the operation: it is asked about, and
+    // Replace for all replaces it.
+    #[test(compio::test)]
+    async fn a_case_variant_that_was_there_before_is_asked_about_where_case_counts()
+    -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("dst"),
+        );
+        for dir in [&one, &two, &dst] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(one.join("A.txt"), "first")?;
+        fs::write(two.join("a.txt"), "second")?;
+        fs::write(dst.join("a.txt"), "old")?;
+        if dst.join("A.txt").exists() {
+            writeln!(
+                io::stderr(),
+                "skipped: the temporary drive ignores letter case"
+            )?;
+            return Ok(());
+        }
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![one.join("A.txt"), two.join("a.txt")],
+                to: dst.clone(),
+            },
+            ReplaceResult::Replace(true),
+        )
+        .await;
+
+        result.expect("the copy succeeds");
+        assert_eq!(offered, [true]);
+        assert_eq!(fs::read_to_string(dst.join("A.txt"))?, "first");
+        assert_eq!(fs::read_to_string(dst.join("a.txt"))?, "second");
+        assert_eq!(fs::read_dir(&dst)?.count(), 2);
+        Ok(())
+    }
+
+    // On a drive that tells letter case apart, a source that meets exactly the name of an item the
+    // operation placed is kept beside it unasked, though another placed item differs from that name
+    // only in letter case.
+    #[test(compio::test)]
+    async fn a_source_meeting_a_placed_spelling_keeps_both_where_case_counts() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, three, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("three"),
+            root.path().join("dst"),
+        );
+        for dir in [&one, &two, &three, &dst] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(one.join("A.txt"), "1")?;
+        fs::write(two.join("a.txt"), "2")?;
+        fs::write(three.join("A.txt"), "3")?;
+        if one.join("a.txt").exists() {
+            writeln!(
+                io::stderr(),
+                "skipped: the temporary drive ignores letter case"
+            )?;
+            return Ok(());
+        }
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![one.join("A.txt"), two.join("a.txt"), three.join("A.txt")],
+                to: dst.clone(),
+            },
+            ReplaceResult::Replace(true),
+        )
+        .await;
+
+        result.expect("the copy succeeds");
+        assert!(offered.is_empty(), "asked about an item it placed");
+        let mut contents: Vec<String> = fs::read_dir(&dst)?
+            .map(|entry| fs::read_to_string(entry?.path()))
+            .collect::<io::Result<_>>()?;
+        contents.sort();
+        assert_eq!(contents, ["1", "2", "3"]);
+        Ok(())
+    }
+
+    // On a drive that tells letter case apart, an item under a folder whose name differs only in
+    // letter case from a folder that the operation filled held its name before the operation: it
+    // is asked about, and Replace for all replaces it.
+    #[test(compio::test)]
+    async fn an_item_under_a_case_variant_folder_that_was_there_before_is_asked_about_where_case_counts()
+    -> io::Result<()> {
+        let root = empty_fs()?;
+        let (one, two, dst) = (
+            root.path().join("one"),
+            root.path().join("two"),
+            root.path().join("dst"),
+        );
+        for dir in [one.join("Sub"), two.join("sub"), dst.join("sub")] {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(one.join("Sub/x.txt"), "first")?;
+        fs::write(two.join("sub/x.txt"), "second")?;
+        fs::write(dst.join("sub/x.txt"), "old")?;
+        if dst.join("Sub").exists() {
+            writeln!(
+                io::stderr(),
+                "skipped: the temporary drive ignores letter case"
+            )?;
+            return Ok(());
+        }
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![one.join("Sub"), two.join("sub")],
+                to: dst.clone(),
+            },
+            ReplaceResult::Replace(true),
+        )
+        .await;
+
+        result.expect("the copy succeeds");
+        assert_eq!(offered, [true]);
+        assert_eq!(fs::read_to_string(dst.join("Sub/x.txt"))?, "first");
+        assert_eq!(fs::read_to_string(dst.join("sub/x.txt"))?, "second");
+        assert_eq!(fs::read_dir(dst.join("sub"))?.count(), 1);
+        Ok(())
+    }
+
     // A name that Keep both gives an item is never one that a later source of the same operation
     // is to be written under: that source finds the name free, is not asked about, and no answer
     // for the first item can remove it.
@@ -3738,11 +4087,11 @@ mod tests {
     }
 
     // Two items with one name moved into one folder where the filesystem cannot refuse to
-    // replace: the first takes the name after the second's check found it free, and the second
-    // asks before replacing it.
+    // replace: the first takes the name after the second's check found it free, and the second,
+    // finding an item this move placed, is kept beside it unasked.
     #[cfg(target_os = "linux")]
     #[test(compio::test)]
-    async fn a_move_of_two_items_with_one_name_asks_before_replacing_the_first() -> io::Result<()> {
+    async fn a_move_of_two_items_with_one_name_keeps_both() -> io::Result<()> {
         if let Some(dir) = super::test_faults::child_directory() {
             super::test_faults::assert_rename_fault();
             let prompts = std::cell::Cell::new(0);
@@ -3759,8 +4108,8 @@ mod tests {
                 prompts.set(prompts.get() + 1);
             })
             .await
-            .expect("skipping the replace ends the move without an error");
-            assert_eq!(prompts.get(), 1);
+            .expect("the move ends without an error");
+            assert_eq!(prompts.get(), 0, "asked about an item the move placed");
             return Ok(());
         }
 
@@ -3771,12 +4120,17 @@ mod tests {
         fs::write(root.path().join("a/notes.txt"), b"a")?;
         fs::write(root.path().join("b/notes.txt"), b"b")?;
         super::test_faults::run_child(
-            "a_move_of_two_items_with_one_name_asks_before_replacing_the_first",
+            "a_move_of_two_items_with_one_name_keeps_both",
             root.path(),
             super::test_faults::Fault::RenameError(libc::EINVAL),
         )?;
         assert_eq!(fs::read(root.path().join("dst/notes.txt"))?, b"a");
-        assert_eq!(fs::read(root.path().join("b/notes.txt"))?, b"b");
+        assert!(!root.path().join("b/notes.txt").exists());
+        let mut contents: Vec<Vec<u8>> = fs::read_dir(root.path().join("dst"))?
+            .map(|entry| fs::read(entry?.path()))
+            .collect::<io::Result<_>>()?;
+        contents.sort();
+        assert_eq!(contents, [b"a".to_vec(), b"b".to_vec()]);
         Ok(())
     }
 
