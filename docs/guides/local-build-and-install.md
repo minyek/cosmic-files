@@ -94,9 +94,10 @@ cargo test --locked --offline --verbose
 cargo test --locked --offline --verbose --all-features
 ```
 
-The operation tests make a bind mount and an overlay in a user namespace of their
-own, so the matrix needs unprivileged user namespaces and util-linux's `unshare`
-and `mount`; without them those tests fail and say so.
+The operation tests make a bind mount, an overlay and a case-folding tmpfs in a
+user namespace of their own, so the matrix needs unprivileged user namespaces,
+util-linux's `unshare` and `mount`, e2fsprogs' `chattr`, and Linux 6.13 or later
+built with `CONFIG_UNICODE`; without them those tests fail and print the error.
 
 Run full gates through the resource-managed detached workflow required by the
 project's operating instructions. Dependencies must be available in the local
