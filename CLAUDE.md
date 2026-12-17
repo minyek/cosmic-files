@@ -84,6 +84,13 @@ For every fix or feature except fork tooling (Fork tooling is exempt, above), do
 asked (user's answer of 2026-12-11; the "Upstream contributions" note under Project memory holds the
 rule they serve):
 
+- **Worth fixing, before an issue is opened.** This check comes before "Open the issue first" and
+  "Follow-up issues": a case that fails it gets no issue, except a security defect, which always gets one.
+  A case passes when an ordinary user reaches it (no root, hand-built mount, or deliberate race) or when it
+  loses or exposes data in a normal setup. A case that fails goes to the README's known limits, written in
+  the branch that found it. A finding from the review of an earlier fix is checked the same way. When
+  three fixes in a row land in one area of the code (a mount, a link, one dialog), ask the user before
+  opening a fourth issue there.
 - **Open the issue first.** Before the work starts, open the fork issue on `minyek/cosmic-files`,
   labelled `bug` or `enhancement`, with the sections Problem, Cause, Fix (proposed), Acceptance
   criteria and Tests. Leave out a section that you cannot fill yet.
