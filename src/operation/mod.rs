@@ -1405,11 +1405,13 @@ async fn copy_or_move(
             .into_iter()
             .zip(std::iter::repeat(to.as_path()))
             .filter_map(|(from, to)| {
-                if matches!(from.parent(), Some(parent) if parent == to)
-                    && matches!(method, Method::Copy)
+                if matches!(method, Method::Copy)
+                    && from
+                        .parent()
+                        .is_some_and(|parent| is_same_folder(parent, to))
                 {
-                    // `from`'s parent is equal to `to` which means we're copying to the same
-                    // directory (duplicating files)
+                    // `from`'s parent is `to`, by path or by what both reach on disk, which means
+                    // we're copying to the same directory (duplicating files)
                     let to = copy_unique_path(&from, to);
                     Some((from, to))
                 } else if let Some(name) = from.file_name() {
@@ -1600,6 +1602,13 @@ impl std::error::Error for SyncError {}
 /// Whether something already holds `path`'s name: a symlink does even when it dangles.
 fn name_is_taken(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// Whether `a` and `b` name one folder: the same path, or two paths that reach one folder on disk,
+/// as through a link to it, a second mount of it or a drive that ignores letter case.
+fn is_same_folder(a: &Path, b: &Path) -> bool {
+    let folder = |path: &Path| -> Option<Identity> { identity_of(&fs::metadata(path).ok()?) };
+    a == b || folder(a).is_some_and(|identity| folder(b) == Some(identity))
 }
 
 pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
@@ -2916,10 +2925,9 @@ mod tests {
         future::join(run, answering).await
     }
 
-    // A move into a folder that names the source's own folder through a symbolic link asks about
-    // the item, as about any taken name, and a cancel leaves it whole, also when the file has
-    // another link elsewhere: the destination is the source itself, not another name of it that
-    // keeps the file once the source goes.
+    // A move into a folder that names the source's own folder through a symbolic link leaves the
+    // item whole, also when the file has another link elsewhere: the destination is the source
+    // itself, not another name of it that keeps the file once the source goes.
     #[cfg(target_os = "linux")]
     #[test(compio::test)]
     async fn a_move_into_its_own_folder_through_a_link_keeps_the_item() -> io::Result<()> {
@@ -2955,6 +2963,113 @@ mod tests {
                 "drag: {cross_device_copy}"
             );
         }
+        Ok(())
+    }
+
+    // A move into a folder that names the source's own folder through a symbolic link is a move
+    // onto itself, as it is when both paths name one folder: nothing is asked, so no answer to a
+    // Replace question can remove the file, and the move succeeds.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn replacing_an_item_with_itself_through_a_link_keeps_it() -> io::Result<()> {
+        for cross_device_copy in [false, true] {
+            let root = empty_fs()?;
+            let folder = root.path().join("folder");
+            fs::create_dir_all(folder.join("sub"))?;
+            fs::write(folder.join("a.txt"), b"a")?;
+            fs::write(folder.join("sub/b.txt"), b"b")?;
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&folder, &link)?;
+
+            for source in [folder.join("a.txt"), folder.join("sub")] {
+                let moving = Operation::Move {
+                    paths: vec![source],
+                    to: link.clone(),
+                    cross_device_copy,
+                };
+                let (result, offered) =
+                    perform_recording_keep_both(moving, ReplaceResult::Replace(true)).await;
+                result.expect("a move onto itself succeeds");
+                assert!(
+                    offered.is_empty(),
+                    "asked to replace the item with itself, drag: {cross_device_copy}"
+                );
+            }
+
+            assert_eq!(
+                fs::read(folder.join("a.txt")).ok().as_deref(),
+                Some(&b"a"[..]),
+                "drag: {cross_device_copy}"
+            );
+            assert_eq!(
+                fs::read(folder.join("sub/b.txt")).ok().as_deref(),
+                Some(&b"b"[..]),
+                "drag: {cross_device_copy}"
+            );
+        }
+        Ok(())
+    }
+
+    // Copying an item into its own folder through a symbolic link duplicates it, as copying it into
+    // its own folder does: nothing is asked, and the item stays beside its copy.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn copying_an_item_into_its_own_folder_through_a_link_duplicates_it() -> io::Result<()> {
+        let root = empty_fs()?;
+        let folder = root.path().join("folder");
+        fs::create_dir_all(folder.join("sub"))?;
+        fs::write(folder.join("a.txt"), b"a")?;
+        fs::write(folder.join("sub/b.txt"), b"b")?;
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&folder, &link)?;
+        let file_copy = super::copy_unique_path(&folder.join("a.txt"), &folder);
+        let folder_copy = super::copy_unique_path(&folder.join("sub"), &folder);
+
+        let (result, offered) = perform_recording_keep_both(
+            Operation::Copy {
+                paths: vec![folder.join("a.txt"), folder.join("sub")],
+                to: link,
+            },
+            ReplaceResult::Replace(true),
+        )
+        .await;
+
+        result.expect("the copy succeeds");
+        assert!(offered.is_empty(), "asked to replace the item with itself");
+        assert_eq!(fs::read(folder.join("a.txt"))?, b"a");
+        assert_eq!(fs::read(&file_copy)?, b"a");
+        assert_eq!(fs::read(folder.join("sub/b.txt"))?, b"b");
+        assert_eq!(fs::read(folder_copy.join("b.txt"))?, b"b");
+        Ok(())
+    }
+
+    // A move of a file onto a hard link of it in another folder is a move, not a move onto itself:
+    // the source goes and the file stays at the destination.
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn a_move_onto_a_hard_link_of_the_file_removes_the_source() -> io::Result<()> {
+        let root = empty_fs()?;
+        let (src, dst) = (root.path().join("src"), root.path().join("dst"));
+        fs::create_dir_all(&src)?;
+        fs::create_dir_all(&dst)?;
+        fs::write(src.join("a.txt"), b"a")?;
+        fs::hard_link(src.join("a.txt"), dst.join("a.txt"))?;
+        let moving = Operation::Move {
+            paths: vec![src.join("a.txt")],
+            to: dst.clone(),
+            cross_device_copy: false,
+        };
+        let answers = Answers {
+            replace: ReplaceResult::Replace(false),
+            item_error: ErrorResolution::Skip(false),
+        };
+
+        perform_answering(moving, Controller::default(), answers)
+            .await
+            .expect("the move succeeds");
+
+        assert!(!src.join("a.txt").exists());
+        assert_eq!(fs::read(dst.join("a.txt"))?, b"a");
         Ok(())
     }
 

@@ -193,8 +193,9 @@ impl Context {
                 .await
                 .map_err(|s| OperationError::from_state(s, &self.controller))?;
 
-            if from_parent == to_parent {
-                // Skip matching source and destination
+            if from_parent == to_parent || same_entry(&from_parent, &to_parent) {
+                // Skip matching source and destination, also when the destination is the source
+                // itself reached by another path
                 continue;
             }
 
@@ -659,6 +660,23 @@ fn one_mount(from: Option<u64>, to: Option<u64>) -> bool {
 /// Without inode numbers, no two entries are known to be one file.
 #[cfg(not(unix))]
 fn other_link_of(_from: &Path, _to: &Path) -> bool {
+    false
+}
+
+/// Whether `from` and `to` are one entry reached by two paths, through a linked folder, a second
+/// mount of its folder or a drive that ignores letter case: the same item in the same folder, not
+/// a hard link of it in another, so that replacing or removing one removes the other.
+#[cfg(unix)]
+fn same_entry(from: &Path, to: &Path) -> bool {
+    super::identity(from).is_some_and(|entry| super::identity(to) == Some(entry))
+        && matches!(
+            (from.parent(), to.parent()),
+            (Some(from_folder), Some(to_folder)) if super::is_same_folder(from_folder, to_folder)
+        )
+}
+
+#[cfg(not(unix))]
+fn same_entry(_from: &Path, _to: &Path) -> bool {
     false
 }
 

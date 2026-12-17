@@ -51,6 +51,16 @@ fn removing_when_reached(ctx: Context, paths: Vec<PathBuf>) -> Context {
     })
 }
 
+/// A user who answers every Replace question with Replace for all, after counting it in `asked`.
+#[cfg(target_os = "linux")]
+fn replacing_all(ctx: Context, asked: &Rc<Cell<usize>>) -> Context {
+    let asked = asked.clone();
+    ctx.on_replace(move |_op, _count| {
+        asked.set(asked.get() + 1);
+        Box::pin(async { ReplaceResult::Replace(true) })
+    })
+}
+
 fn write_files(dir: &Path, names: &[&str]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     for name in names {
@@ -836,8 +846,8 @@ fn rerun_with_mounts(dir: &Path, mounts: &str, test: &str) -> io::Result<()> {
     );
     assert!(
         log.contains("running 1 test"),
-        "the child did not run the test, which needs unprivileged user namespaces and util-linux's \
-         unshare and mount: {log}"
+        "the child did not run the test: `{mounts}` failed, or unprivileged user namespaces \
+         or util-linux's unshare are missing: {log}"
     );
     assert!(output.status.success(), "{log}");
     Ok(())
@@ -950,30 +960,67 @@ async fn a_source_that_cannot_be_removed_is_listed_as_a_failed_removal() -> io::
     Ok(())
 }
 
-// A move into a second mount of the source's own folder asks about the item, as about any taken
-// name, and a cancel leaves it whole: the destination is the source itself, seen through the other
-// mount, not another name of it that keeps the file once the source goes.
+/// Moves each source in `folder` into `other_path`, another path of that folder, by a keyboard
+/// move and by a drag, answering Replace for all to any question, and checks that each is a move
+/// onto itself: nothing is asked or reported, and the file and the folder's file stay whole.
+#[cfg(target_os = "linux")]
+async fn assert_moves_onto_themselves(folder: &Path, other_path: &Path) -> io::Result<()> {
+    for cross_device_copy in [false, true] {
+        let asked = Rc::new(Cell::new(0));
+        let (result, moved, skipped) = run_moving(
+            replacing_all(Context::new(Controller::default()), &asked),
+            [
+                (folder.join("a.txt"), other_path.join("a.txt")),
+                (folder.join("sub"), other_path.join("sub")),
+            ],
+            Method::Move { cross_device_copy },
+        )
+        .await;
+        result.expect("a move onto itself succeeds");
+        assert_eq!(asked.get(), 0, "asked to replace the item with itself");
+        assert!(moved.is_empty() && skipped.is_empty());
+        assert_eq!(fs::read(folder.join("a.txt"))?, b"a.txt");
+        assert_eq!(fs::read(folder.join("sub/b.txt"))?, b"b.txt");
+    }
+    Ok(())
+}
+
+// A move into a second mount of the source's own folder is a move onto itself: the destination is
+// the source, seen through the other mount, so nothing is asked and no answer can remove it.
 #[cfg(target_os = "linux")]
 #[test(compio::test)]
 async fn a_move_into_a_bind_mount_of_its_own_folder_keeps_the_item() -> io::Result<()> {
     if let Some(dir) = std::env::var_os(MOUNTED).map(PathBuf::from) {
-        let src = dir.join("fs/src/a.txt");
-        let (_result, _moved, _skipped) = run_moving(
-            Context::new(Controller::default()),
-            [(src.clone(), dir.join("bind/a.txt"))],
-            MOVE,
-        )
-        .await;
-        assert_eq!(fs::read(&src)?, b"a.txt");
-        return Ok(());
+        return assert_moves_onto_themselves(&dir.join("fs/src"), &dir.join("bind")).await;
     }
     let dir = tempfile::tempdir()?;
     write_files(&dir.path().join("fs/src"), &["a.txt"])?;
+    write_files(&dir.path().join("fs/src/sub"), &["b.txt"])?;
     fs::create_dir(dir.path().join("bind"))?;
     rerun_with_mounts(
         dir.path(),
         r#"mount --bind "$1/fs/src" "$1/bind""#,
         "a_move_into_a_bind_mount_of_its_own_folder_keeps_the_item",
+    )
+}
+
+// A move into its own folder spelled in other letter case, on a drive that ignores case, is a move
+// onto itself too. A child mounts a case-folding tmpfs, which needs Linux 6.13 or later.
+#[cfg(target_os = "linux")]
+#[test(compio::test)]
+async fn a_move_into_its_own_folder_spelled_in_other_case_keeps_the_item() -> io::Result<()> {
+    if let Some(dir) = std::env::var_os(MOUNTED).map(PathBuf::from) {
+        let folder = dir.join("ci/top/Folder");
+        write_files(&folder, &["a.txt"])?;
+        write_files(&folder.join("sub"), &["b.txt"])?;
+        return assert_moves_onto_themselves(&folder, &dir.join("ci/top/FOLDER")).await;
+    }
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("ci"))?;
+    rerun_with_mounts(
+        dir.path(),
+        r#"mount -t tmpfs -o casefold none "$1/ci" && mkdir "$1/ci/top" && chattr +F "$1/ci/top""#,
+        "a_move_into_its_own_folder_spelled_in_other_case_keeps_the_item",
     )
 }
 
